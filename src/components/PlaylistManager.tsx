@@ -1291,6 +1291,7 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
           <ExtractionProgressModal
             progress={extractionProgress}
             playlistName={extractionPlaylist?.name || 'Achour Player'}
+            playlistType={extractionPlaylist?.type}
             language={settings.language}
             onMinimize={() => {
               minimizedModalRef.current = true;

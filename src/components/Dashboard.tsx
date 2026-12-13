@@ -1262,6 +1262,7 @@ if (currentView === 'settings') return (
             <ExtractionProgressModal
               progress={extractionProgress}
               playlistName={activePlaylistName}
+              playlistType={activePlaylistData?.type}
               language={settings.language}
               onMinimize={() => {
                 if (activePlaylistData) {

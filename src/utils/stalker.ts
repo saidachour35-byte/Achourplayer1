@@ -907,7 +907,37 @@ const STALKER_EXPIRY_KEYS = [
   'expires',
   'expire',
   'end',
-  'date_end'
+  'date_end',
+  'expire_at',
+  'expires_at',
+  'valid_to',
+  'validity',
+  'end_subscription',
+  'subscription_expires',
+  'tariff_end_date',
+  'package_end',
+  'end_tariff',
+  'billing_end',
+  'account_expires',
+  'stb_expire',
+  'mac_expire',
+  'tariff_expired',
+  'expire_billing',
+  'end_billing',
+  'finish_date',
+  'expired',
+  'expiry',
+  'expiry_date',
+  'subscription_end',
+  'end_period',
+  'period_end',
+  'tariff_end',
+  'tariff_expire',
+  'account_expire',
+  'user_expire',
+  'service_expire',
+  'sub_expire',
+  'end_date_s'
 ] as const;
 
 const looksLikeExpiryValue = (value: unknown): boolean => {
@@ -925,7 +955,7 @@ export const extractStalkerExpiryDate = (payload: any): string | null => {
   const visited = new Set<any>();
 
   const scanRecursive = (obj: any, depth = 0): string | null => {
-    if (!obj || typeof obj !== 'object' || depth > 5 || visited.has(obj)) {
+    if (!obj || typeof obj !== 'object' || depth > 8 || visited.has(obj)) {
       return null;
     }
     visited.add(obj);
@@ -948,7 +978,6 @@ export const extractStalkerExpiryDate = (payload: any): string | null => {
       }
     }
 
-    // Also check tariff or subscription array / object items specifically
     for (const [k, v] of Object.entries(obj)) {
       if (v && typeof v === 'object' && !visited.has(v)) {
         const found = scanRecursive(v, depth + 1);
@@ -1083,8 +1112,12 @@ export async function authenticateStalkerPortal(
         };
       }
 
-      // Extract genuine expiry date strictly (never use `phone`)
-      let expDate: string | null = extractStalkerExpiryDate(profileJs) || extractStalkerExpiryDate(handshakeData?.js);
+      // Extract genuine expiry date strictly
+      let expDate: string | null =
+        extractStalkerExpiryDate(profileJs) ||
+        extractStalkerExpiryDate(profileData) ||
+        extractStalkerExpiryDate(handshakeData?.js) ||
+        extractStalkerExpiryDate(handshakeData);
 
       if (!expDate) {
         try {
@@ -1109,6 +1142,58 @@ export async function authenticateStalkerPortal(
             signal
           );
           expDate = extractStalkerExpiryDate(stbMainData?.js) || extractStalkerExpiryDate(stbMainData);
+        } catch {}
+      }
+
+      if (!expDate) {
+        try {
+          const accData2 = await stalkerRequest(
+            cleanPortal,
+            cleanMac,
+            { type: 'stb', action: 'get_account_info' },
+            token,
+            signal
+          );
+          expDate = extractStalkerExpiryDate(accData2?.js) || extractStalkerExpiryDate(accData2);
+        } catch {}
+      }
+
+      if (!expDate) {
+        try {
+          const accData3 = await stalkerRequest(
+            cleanPortal,
+            cleanMac,
+            { type: 'account_info', action: 'get_profile' },
+            token,
+            signal
+          );
+          expDate = extractStalkerExpiryDate(accData3?.js) || extractStalkerExpiryDate(accData3);
+        } catch {}
+      }
+
+      if (!expDate) {
+        try {
+          const accData4 = await stalkerRequest(
+            cleanPortal,
+            cleanMac,
+            { type: 'user_profile', action: 'get' },
+            token,
+            signal
+          );
+          expDate = extractStalkerExpiryDate(accData4?.js) || extractStalkerExpiryDate(accData4);
+        } catch {}
+      }
+
+      if (!expDate) {
+        try {
+          const accData5 = await stalkerRequest(
+            cleanPortal,
+            cleanMac,
+            { type: 'stb', action: 'get_settings' },
+            token,
+            signal
+          );
+          expDate = extractStalkerExpiryDate(accData5?.js) || extractStalkerExpiryDate(accData5);
         } catch {}
       }
 

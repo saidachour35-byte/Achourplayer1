@@ -8,6 +8,7 @@ import { Language } from '../types';
 interface ExtractionProgressModalProps {
   progress: ExtractionProgress;
   playlistName: string;
+  playlistType?: 'm3u' | 'xtream' | 'stalker';
   language: Language;
   onClose: () => void;
   onMinimize?: () => void;
@@ -20,6 +21,7 @@ interface ExtractionProgressModalProps {
 export default function ExtractionProgressModal({
   progress,
   playlistName,
+  playlistType,
   language,
   onClose,
   onMinimize,
@@ -172,7 +174,18 @@ export default function ExtractionProgressModal({
                 <span>{t('watch_live_now')}</span>
               </button>
             )}
-            {onMinimize && (
+            {playlistType === 'stalker' && onMinimize ? (
+              <button
+                onClick={onMinimize}
+                data-tv-focusable="true"
+                tabIndex={0}
+                className="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white font-medium text-xs flex items-center gap-1.5 transition-colors focus:outline-none cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>{t('close')}</span>
+              </button>
+            ) : null}
+            {onMinimize && playlistType !== 'stalker' && (
               <button
                 onClick={onMinimize}
                 data-tv-focusable="true"
@@ -182,7 +195,7 @@ export default function ExtractionProgressModal({
                 {t('minimize_background')}
               </button>
             )}
-            {onPause && (
+            {playlistType !== 'stalker' && onPause && (
               <button
                 onClick={onPause}
                 data-tv-focusable="true"

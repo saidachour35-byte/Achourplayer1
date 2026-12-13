@@ -1738,15 +1738,15 @@ export class ExtractionService {
         return Promise.resolve();
       };
 
-      const emitCatalogProgress = () => {
+      const emitCatalogProgress = (vodDoneNow = false, seriesDoneNow = false) => {
         const now = Date.now();
-        if (now - lastProgressAt < 250) return;
+        if (now - lastProgressAt < 250 && !vodDoneNow && !seriesDoneNow) return;
         lastProgressAt = now;
 
         const mDenom = movieExpectedTotal > counts.movie ? movieExpectedTotal : Math.max(counts.movie * 2, 15000);
         const sDenom = seriesExpectedTotal > counts.series ? seriesExpectedTotal : Math.max(counts.series * 2, 6000);
-        const mFrac = skipVodAlreadyReady ? 1 : (counts.movie > 0 ? Math.min(1, counts.movie / mDenom) : 0);
-        const sFrac = skipSeriesAlreadyReady ? 1 : (counts.series > 0 ? Math.min(1, counts.series / sDenom) : 0);
+        const mFrac = vodDoneNow || skipVodAlreadyReady ? 1 : (counts.movie > 0 ? Math.min(1, counts.movie / mDenom) : 0);
+        const sFrac = seriesDoneNow || skipSeriesAlreadyReady ? 1 : (counts.series > 0 ? Math.min(1, counts.series / sDenom) : 0);
         const pct = Math.min(97, 52 + Math.round(((mFrac + sFrac) / 2) * 45));
 
         emitStalkerProgress({
@@ -1755,8 +1755,8 @@ export class ExtractionService {
           message: `جاري استخراج المكتبة... أفلام: ${counts.movie} | مسلسلات: ${counts.series}`,
           counts: { ...counts },
           liveReady: true,
-          movieReady: skipVodAlreadyReady,
-          seriesReady: skipSeriesAlreadyReady,
+          movieReady: vodDoneNow || skipVodAlreadyReady,
+          seriesReady: seriesDoneNow || skipSeriesAlreadyReady,
           categoriesReady: true,
           completedTypes: [...completedTypes]
         });
@@ -1939,6 +1939,8 @@ export class ExtractionService {
 
       if (vodDone) this.emitTypeReady(playlistId, 'movie', counts.movie);
       if (seriesDone) this.emitTypeReady(playlistId, 'series', counts.series);
+
+      emitCatalogProgress(vodDone, seriesDone);
 
       const totalExtracted = counts.live + counts.movie + counts.series;
       if (totalExtracted === 0 && liveCatsRaw.length === 0 && vodCatsRaw.length === 0 && seriesCatsRaw.length === 0) {
