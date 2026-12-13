@@ -1,0 +1,22 @@
+#EXTM3U
+
+#EXTINF:-1 tvg-id="LBCI.lb" tvg-name="LBCI Lebanon" tvg-logo="https://i.imgur.com/8Z6Kx7z.png" group-title="Lebanon",LBCI Lebanon
+https://lbci-live.live.ondemand.rtmp.to/hls/live/stream.m3u8
+
+#EXTINF:-1 tvg-id="MTV.lb" tvg-name="MTV Lebanon" tvg-logo="https://i.imgur.com/2Y3Kx7z.png" group-title="Lebanon",MTV Lebanon
+https://mtv-live.live.ondemand.rtmp.to/hls/live/stream.m3u8
+
+#EXTINF:-1 tvg-id="AlJadeed.lb" tvg-name="Al Jadeed" tvg-logo="https://i.imgur.com/3Y3Kx7z.png" group-title="Lebanon",Al Jadeed
+https://aljadeed-live.live.ondemand.rtmp.to/hls/live/stream.m3u8
+
+#EXTINF:-1 tvg-id="AlManar.lb" tvg-name="Al Manar" tvg-logo="https://i.imgur.com/4Y3Kx7z.png" group-title="Lebanon",Al Manar
+https://almanar-live.live.ondemand.rtmp.to/hls/live/stream.m3u8
+
+#EXTINF:-1 tvg-id="OTV.lb" tvg-name="OTV Lebanon" tvg-logo="https://i.imgur.com/5Y3Kx7z.png" group-title="Lebanon",OTV Lebanon
+https://otv-live.live.ondemand.rtmp.to/hls/live/stream.m3u8
+
+#EXTINF:-1 tvg-id="TeleLiban.lb" tvg-name="Tele Liban" tvg-logo="https://i.imgur.com/6Y3Kx7z.png" group-title="Lebanon",Tele Liban
+https://teleliban-live.live.ondemand.rtmp.to/hls/live/stream.m3u8
+
+#EXTINF:-1 tvg-id="AlMayadeen.lb" tvg-name="Al Mayadeen" tvg-logo="https://i.imgur.com/7Y3Kx7z.png" group-title="Lebanon",Al Mayadeen
+https://almayadeen-live.live.ondemand.rtmp.to/hls/live/stream.m3u8
