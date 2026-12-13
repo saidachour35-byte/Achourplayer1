@@ -7,7 +7,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { 
   ChevronLeft, Plus, Trash2, Globe, Server, Link as LinkIcon, 
   Upload, CheckCircle2, Check, Lock, Tv, AlertCircle, Copy, Eye, 
-  EyeOff, FileText, Sparkles, RefreshCw, Layers, ShieldCheck, Film, Clapperboard
+  EyeOff, FileText, Sparkles, RefreshCw, Layers, ShieldCheck, Film, Clapperboard, Activity
 } from 'lucide-react';
 import axios from 'axios';
 import { AppSettings, Playlist, PlaylistType } from '../types';
@@ -20,6 +20,7 @@ import { testXtreamConnection, iptvGlobalCache } from '../utils/iptv';
 import { initDB, clearPlaylistData, getPlaylistExtractionStatus } from '../lib/db';
 import { ExtractionService, ExtractionProgress } from '../utils/extractionService';
 import ExtractionProgressModal from './ExtractionProgressModal';
+import StalkerDiagnosticModal from './StalkerDiagnosticModal';
 import { isValidStalkerMac, normalizeStalkerMac, normalizeStalkerPortalUrl } from '../utils/stalker';
 
 interface PlaylistManagerProps {
@@ -68,6 +69,7 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
 
   // Link Inspector & View Modal state
   const [inspectPlaylist, setInspectPlaylist] = useState<Playlist | null>(null);
+  const [diagPlaylist, setDiagPlaylist] = useState<Playlist | null>(null);
   const [showPassword, setShowPassword] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [uploadSuccessToast, setUploadSuccessToast] = useState<string | null>(null);
@@ -862,6 +864,23 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
                           </button>
                         )}
 
+                        {/* Stalker Expiry Diagnostic Report Button */}
+                        {p.type === 'stalker' && (
+                          <button
+                            type="button"
+                            data-tv-focusable="true"
+                            tabIndex={0}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setDiagPlaylist(p);
+                            }}
+                            className="p-2 text-zinc-300 hover:text-gold hover:bg-gold/10 rounded-xl transition-colors cursor-pointer"
+                            title={isRtl ? 'تشخيص انتهاء الاشتراك' : 'Diagnose Expiry'}
+                          >
+                            <Activity size={16} />
+                          </button>
+                        )}
+
                         {/* Inspect Link Button */}
                         <button
                           data-tv-focusable="true"
@@ -1242,19 +1261,37 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
               </div>
 
               {/* Actions Footer */}
-              <div className={`pt-3 border-t border-white/10 flex items-center justify-between gap-2 ${isRtl ? 'flex-row-reverse' : ''}`}>
-                <button
-                  data-tv-focusable="true"
-                  data-tv-inspect-activate="true"
-                  tabIndex={0}
-                  onClick={() => {
-                    handleSelect(inspectPlaylist);
-                    setInspectPlaylist(null);
-                  }}
-                  className="px-4 py-2 bg-gold text-black rounded-lg text-xs font-medium uppercase hover:bg-gold/80 transition-all shadow-md cursor-pointer"
-                >
-                  {isRtl ? 'تفعيل هذه القائمة الآن' : 'Activate Playlist'}
-                </button>
+              <div className={`pt-3 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 ${isRtl ? 'flex-row-reverse' : ''}`}>
+                <div className={`flex items-center gap-2 ${isRtl ? 'flex-row-reverse' : ''}`}>
+                  <button
+                    data-tv-focusable="true"
+                    data-tv-inspect-activate="true"
+                    tabIndex={0}
+                    onClick={() => {
+                      handleSelect(inspectPlaylist);
+                      setInspectPlaylist(null);
+                    }}
+                    className="px-4 py-2 bg-gold text-black rounded-lg text-xs font-medium uppercase hover:bg-gold/80 transition-all shadow-md cursor-pointer"
+                  >
+                    {isRtl ? 'تفعيل هذه القائمة الآن' : 'Activate Playlist'}
+                  </button>
+                  {inspectPlaylist.type === 'stalker' && (
+                    <button
+                      type="button"
+                      data-tv-focusable="true"
+                      tabIndex={0}
+                      onClick={() => {
+                        const target = inspectPlaylist;
+                        setInspectPlaylist(null);
+                        setDiagPlaylist(target);
+                      }}
+                      className="px-3 py-2 bg-white/10 text-gold rounded-lg text-xs font-medium hover:bg-white/20 transition-all cursor-pointer flex items-center gap-1.5"
+                    >
+                      <Activity size={14} />
+                      <span>{isRtl ? 'تشخيص الاشتراك' : 'Diagnose'}</span>
+                    </button>
+                  )}
+                </div>
                 <button
                   data-tv-focusable="true"
                   tabIndex={0}
@@ -1350,6 +1387,14 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
           />
         )}
       </AnimatePresence>
+
+      {/* Stalker Subscription Expiry Diagnostic Modal */}
+      <StalkerDiagnosticModal
+        isOpen={Boolean(diagPlaylist)}
+        playlist={diagPlaylist}
+        language={settings.language}
+        onClose={() => setDiagPlaylist(null)}
+      />
     </div>
   );
 }

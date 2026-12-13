@@ -147,7 +147,311 @@ const seriesListCache = new Map<
 const zeroIndexedTypes = new Set<string>();
 const zeroIndexProbedTypes = new Set<string>();
 
-let stalkerExtractionConcurrency = 12;
+export interface StalkerDiagFieldInfo {
+  path: string;
+  type: string;
+  format: string;
+}
+
+export interface StalkerDiagCandidateInfo {
+  path: string;
+  type: string;
+  format: string;
+  matchedExpiryKey: boolean;
+  looksLikeExpiryValue: boolean;
+  parseStalkerExpiryResult: string | null;
+  verdict: string;
+}
+
+export interface StalkerDiagAttemptInfo {
+  endpointPath: string;
+  transport: 'native_cap' | 'native_fetch' | 'web_proxy';
+  httpStatus?: number;
+  ok: boolean;
+  jsonParsed: boolean;
+  nonJsonReason?: string;
+  error?: string;
+}
+
+export interface StalkerDiagStepResult {
+  step: string;
+  typeParam: string;
+  actionParam: string;
+  executed: boolean;
+  success: boolean;
+  httpStatus?: number;
+  error?: string;
+  attempts: StalkerDiagAttemptInfo[];
+  fields: StalkerDiagFieldInfo[];
+  expiryCandidates: StalkerDiagCandidateInfo[];
+  extractedExpiry: string | null;
+  parseReasonIfEmpty?: string;
+}
+
+export interface StalkerDiagnosticReport {
+  reportVersion: number;
+  generatedAt: string;
+  platform: 'native' | 'web';
+  finalAuthOk: boolean;
+  finalExtractedExpiry: string | null;
+  authError?: string;
+  summaryReasons: string[];
+  steps: StalkerDiagStepResult[];
+}
+
+const STALKER_DIAG_STORAGE_KEY = 'achour_stalker_diag_report';
+
+const SENSITIVE_KEY_RE = /(?:^|_)(mac|token|random|pass|pwd|password|cookie|auth|sn|serial|device_id|device_id2|uid|signature|sign|key|secret|login|username|user|fname|lname|name|full_name|email|mail|ip|address|pin|metrics|ls|account_number|parent_password|stb_sn|hw_version_2|hash)(?:$|_)/i;
+const EXPIRY_OR_DATE_KEY_RE = /(exp|end|valid|date|time|tariff|plan|pack|sub|bill|finish|period|status|block|active|trial|phone|note|info|msg|comment)/i;
+
+const sanitizeEndpointPath = (rawUrl: string): string => {
+  try {
+    const u = new URL(rawUrl, 'http://localhost');
+    return u.pathname || '/';
+  } catch {
+    const clean = String(rawUrl || '').split('?')[0];
+    return clean.replace(/^https?:\/\/[^/]+/i, '') || '/';
+  }
+};
+
+export const scrubSensitiveText = (
+  input: unknown,
+  secrets: { mac?: string; token?: string; portalUrl?: string } = {}
+): string => {
+  let str = String(input ?? '');
+  if (!str) return '';
+  if (secrets.mac) {
+    const escaped = secrets.mac.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    str = str.replace(new RegExp(escaped, 'gi'), '[REDACTED_MAC]');
+  }
+  if (secrets.token && secrets.token.length >= 4) {
+    const escaped = secrets.token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    str = str.replace(new RegExp(escaped, 'g'), '[REDACTED_TOKEN]');
+  }
+  if (secrets.portalUrl) {
+    try {
+      const u = new URL(normalizeStalkerPortalUrl(secrets.portalUrl));
+      if (u.host) {
+        const escapedHost = u.host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        str = str.replace(new RegExp(escapedHost, 'gi'), '[REDACTED_HOST]');
+      }
+    } catch {}
+  }
+  // Scrub any remaining MAC patterns, bearer tokens, URL query params, cookies, or hosts
+  str = str.replace(/([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}/g, '[REDACTED_MAC]');
+  str = str.replace(/Bearer\s+[^\s,;]+/gi, 'Bearer [REDACTED_TOKEN]');
+  str = str.replace(/(mac|token|password|pwd|cookie|sn|uid|device_id\d*)=([^&\s;]+)/gi, '$1=[REDACTED]');
+  str = str.replace(/https?:\/\/[^/\s]+/gi, 'http://[REDACTED_HOST]');
+  return str.slice(0, 400);
+};
+
+const describeValueFormat = (keyName: string, value: unknown): { format: string; isDateLike: boolean } => {
+  if (value === null) return { format: 'null', isDateLike: false };
+  if (value === undefined) return { format: 'undefined', isDateLike: false };
+  if (Array.isArray(value)) return { format: `array(len=${value.length})`, isDateLike: false };
+  if (typeof value === 'object') return { format: `object(keys=${Object.keys(value).length})`, isDateLike: false };
+  if (typeof value === 'boolean') return { format: `boolean(${value})`, isDateLike: false };
+
+  const raw = String(value).trim();
+  const isPhoneKey = /(?:^|_)phone(?:$|_)/i.test(keyName);
+
+  if (typeof value === 'string' && raw === '') {
+    return { format: 'empty_string', isDateLike: false };
+  }
+
+  // Check explicit date/timestamp patterns first (even if inside phone/comment/etc.)
+  if (/^\d+$/.test(raw)) {
+    const n = Number(raw);
+    if ((raw.length === 10 || raw.length === 13) && !isPhoneKey) {
+      const sec = raw.length === 10 ? n : Math.floor(n / 1000);
+      if (sec >= 946684800 && sec <= 4102444800) {
+        const iso = new Date(sec * 1000).toISOString().slice(0, 19) + 'Z';
+        return { format: `unix_${raw.length === 10 ? 'sec' : 'ms'}(${iso})`, isDateLike: true };
+      }
+    }
+    if (raw.length === 8 && /^(19|20|21)\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])$/.test(raw) && !isPhoneKey) {
+      return { format: `date_yyyymmdd(${raw.slice(0, 4)}-${raw.slice(4, 6)}-${raw.slice(6, 8)})`, isDateLike: true };
+    }
+    if (raw === '0' || raw === '1') {
+      return { format: `number_flag(${raw})`, isDateLike: false };
+    }
+    if (isPhoneKey) {
+      return { format: `[REDACTED_PHONE_DIGITS](len=${raw.length})`, isDateLike: false };
+    }
+    return { format: `${typeof value}_digits(len=${raw.length})`, isDateLike: false };
+  }
+
+  if (/^0{4}-0{2}-0{2}/.test(raw) || /^1970-01-01/.test(raw)) {
+    return { format: `placeholder_zero_date(${raw})`, isDateLike: true };
+  }
+  if (/^\d{4}[./-]\d{1,2}[./-]\d{1,2}(?:[T\s]+\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i.test(raw)) {
+    const shape = raw.replace(/\d/g, '0');
+    const yearMatch = raw.match(/^(\d{4})/);
+    return { format: `date_ymd(${shape}, year=${yearMatch?.[1] || '?'})`, isDateLike: true };
+  }
+  if (/^\d{1,2}[./-]\d{1,2}[./-]\d{4}(?:\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[ap]m)?)?$/i.test(raw)) {
+    const shape = raw.replace(/\d/g, '0');
+    const yearMatch = raw.match(/(\d{4})/);
+    return { format: `date_dmy_or_mdy(${shape}, year=${yearMatch?.[1] || '?'})`, isDateLike: true };
+  }
+  if (/[a-zA-Z]{3,}/.test(raw) && /\d{4}/.test(raw) && !Number.isNaN(Date.parse(raw))) {
+    const iso = new Date(Date.parse(raw)).toISOString().slice(0, 19) + 'Z';
+    const shape = raw.replace(/[A-Za-z]+/g, 'Word').replace(/\d+/g, '0');
+    return { format: `natural_date_string("${shape}" -> ${iso})`, isDateLike: true };
+  }
+
+  if (isPhoneKey || SENSITIVE_KEY_RE.test(keyName)) {
+    return { format: `[REDACTED](len=${raw.length})`, isDateLike: false };
+  }
+
+  const lower = raw.toLowerCase();
+  if (['unlimited', 'infinite', 'lifetime', 'forever', 'none', 'n/a', 'na', 'null', 'undefined', 'active', 'blocked', 'expired'].includes(lower)) {
+    return { format: `keyword("${lower}")`, isDateLike: true };
+  }
+
+  if (EXPIRY_OR_DATE_KEY_RE.test(keyName)) {
+    // Show only safe shape (digits->0, alpha->a) so no personal strings leak
+    const safeShape = raw.slice(0, 48).replace(/[A-Za-z]+/g, 'a').replace(/\d+/g, '0');
+    return { format: `string(len=${raw.length}, shape="${safeShape}")`, isDateLike: true };
+  }
+
+  return { format: `${typeof value}(len=${raw.length})`, isDateLike: false };
+};
+
+const inspectStalkerPayloadForDiag = (
+  payload: any
+): {
+  fields: StalkerDiagFieldInfo[];
+  expiryCandidates: StalkerDiagCandidateInfo[];
+  extractedExpiry: string | null;
+} => {
+  const fields: StalkerDiagFieldInfo[] = [];
+  const expiryCandidates: StalkerDiagCandidateInfo[] = [];
+  const visited = new Set<any>();
+
+  const walk = (node: any, path: string, keyName: string, depth: number) => {
+    if (fields.length >= 250 || depth > 6) return;
+
+    if (node === null || node === undefined || typeof node !== 'object') {
+      const { format, isDateLike } = describeValueFormat(keyName, node);
+      const jsType = node === null ? 'null' : typeof node;
+      fields.push({ path: path || '(root)', type: jsType, format });
+
+      const lowerKey = keyName.toLowerCase();
+      const matchedExact = STALKER_EXPIRY_KEYS.some((k) => k === lowerKey);
+      const matchedPartial = STALKER_EXPIRY_KEYS.some((sk) => lowerKey.includes(sk));
+      const matchedKey = matchedExact || matchedPartial;
+      const keySuggestsDate = EXPIRY_OR_DATE_KEY_RE.test(keyName);
+
+      if (matchedKey || isDateLike || (keySuggestsDate && node !== null && String(node).trim() !== '')) {
+        const looksValid = looksLikeExpiryValue(node);
+        const parsedCand = parseStalkerExpiryCandidate(node);
+        let verdict = 'ignored_non_expiry';
+        if (parsedCand && matchedKey) {
+          verdict = 'ACCEPTED';
+        } else if (parsedCand && !matchedKey) {
+          verdict = 'DATE_VALUE_FOUND_BUT_KEY_NOT_IN_STALKER_EXPIRY_KEYS';
+        } else if (matchedKey && !looksValid) {
+          verdict = 'REJECTED_BY_looksLikeExpiryValue';
+        } else if (matchedKey && !parsedCand) {
+          verdict = 'REJECTED_BY_parseStalkerExpiryCandidate';
+        } else if (!parsedCand && isDateLike) {
+          verdict = 'DATE_LIKE_UNPARSED_OR_PLACEHOLDER';
+        }
+        expiryCandidates.push({
+          path: path || '(root)',
+          type: jsType,
+          format,
+          matchedExpiryKey: matchedKey,
+          looksLikeExpiryValue: looksValid,
+          parseStalkerExpiryResult: parsedCand,
+          verdict
+        });
+      }
+      return;
+    }
+
+    if (visited.has(node)) return;
+    visited.add(node);
+
+    if (Array.isArray(node)) {
+      fields.push({ path: path || '(root)', type: 'array', format: `array(len=${node.length})` });
+      const sampleCount = Math.min(node.length, 3);
+      for (let i = 0; i < sampleCount; i++) {
+        walk(node[i], `${path}[${i}]`, keyName, depth + 1);
+      }
+      return;
+    }
+
+    if (path) {
+      fields.push({ path, type: 'object', format: `object(keys=${Object.keys(node).length})` });
+    }
+    for (const [k, v] of Object.entries(node)) {
+      const childPath = path ? `${path}.${k}` : k;
+      walk(v, childPath, k, depth + 1);
+    }
+  };
+
+  if (payload !== null && payload !== undefined) {
+    walk(payload, '', '', 0);
+  }
+
+  return {
+    fields,
+    expiryCandidates,
+    extractedExpiry: extractStalkerExpiryDate(payload)
+  };
+};
+
+interface ActiveAuthDiagCollector {
+  secrets: { mac: string; portalUrl: string; token?: string };
+  steps: StalkerDiagStepResult[];
+  pendingAttemptsByAction: Map<string, StalkerDiagAttemptInfo[]>;
+}
+
+const activeAuthDiagCollectors = new Map<string, ActiveAuthDiagCollector>();
+let lastStalkerDiagnosticReport: StalkerDiagnosticReport | null = (() => {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(STALKER_DIAG_STORAGE_KEY);
+      if (raw) return JSON.parse(raw) as StalkerDiagnosticReport;
+    }
+  } catch {}
+  return null;
+})();
+
+const saveStalkerDiagnosticReport = (report: StalkerDiagnosticReport) => {
+  lastStalkerDiagnosticReport = report;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(STALKER_DIAG_STORAGE_KEY, JSON.stringify(report));
+    }
+  } catch {}
+};
+
+export const getStalkerDiagnosticReportData = (): StalkerDiagnosticReport | null => lastStalkerDiagnosticReport;
+
+export const getStalkerDiagnosticReport = (): string => {
+  if (!lastStalkerDiagnosticReport) {
+    return 'No Stalker diagnostic report captured yet. Click "تشخيص الآن / Run Check" on a Stalker playlist.';
+  }
+  try {
+    return JSON.stringify(lastStalkerDiagnosticReport, null, 2);
+  } catch {
+    return 'Failed to serialize diagnostic report';
+  }
+};
+
+export const clearStalkerDiagnosticReport = (): void => {
+  lastStalkerDiagnosticReport = null;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(STALKER_DIAG_STORAGE_KEY);
+    }
+  } catch {}
+};
+
+let stalkerExtractionConcurrency = 16;
 export const getStalkerExtractionConcurrency = (): number => stalkerExtractionConcurrency;
 export const setStalkerExtractionConcurrency = (limit: number): void => {
   const num = Number(limit);
@@ -467,16 +771,23 @@ export const isStalkerPlayableRef = (url?: string | null): boolean => {
   );
 };
 
-export const resolveStalkerLogo = (rawLogo: unknown, portalUrl: string): string | undefined => {
+export const resolveStalkerLogo = (
+  rawLogo: unknown,
+  portalUrl: string,
+  precomputedOrigin?: string,
+  isStalkerPortalPath?: boolean
+): string | undefined => {
   if (rawLogo === undefined || rawLogo === null) return undefined;
   const trimmed = String(rawLogo).trim();
   if (!trimmed || trimmed === '0' || trimmed.toLowerCase() === 'null' || trimmed.toLowerCase() === 'undefined') return undefined;
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
   if (trimmed.startsWith('//')) return `http:${trimmed}`;
-  let origin = '';
-  try {
-    origin = new URL(normalizeStalkerPortalUrl(portalUrl)).origin;
-  } catch {}
+  let origin = precomputedOrigin || '';
+  if (!origin) {
+    try {
+      origin = new URL(normalizeStalkerPortalUrl(portalUrl)).origin;
+    } catch {}
+  }
   if (!origin) return undefined;
 
   // Relative path starting with slash
@@ -493,8 +804,7 @@ export const resolveStalkerLogo = (rawLogo: unknown, portalUrl: string): string 
   }
 
   // If portal URL explicitly includes stalker_portal
-  const cleanPortal = portalUrl.toLowerCase();
-  if (cleanPortal.includes('stalker_portal')) {
+  if (isStalkerPortalPath ?? portalUrl.toLowerCase().includes('stalker_portal')) {
     return `${origin}/stalker_portal/misc/logos/320/${trimmed}`;
   }
 
@@ -565,7 +875,7 @@ async function nativeExecuteRequest(
   timeoutMs: number,
   signal?: AbortSignal,
   cookieSessionKey?: string
-): Promise<{ status: number; text: string; data?: any; url?: string }> {
+): Promise<{ status: number; text: string; data?: any; url?: string; transport?: 'native_cap' | 'native_fetch'; capFallbackError?: string }> {
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
   // CapacitorHttp on Android native executes via OkHttp and preserves Cookie & User-Agent headers
@@ -573,6 +883,8 @@ async function nativeExecuteRequest(
     Capacitor.isPluginAvailable('CapacitorHttp') ||
     Boolean((window as any)?.Capacitor?.Plugins?.CapacitorHttp) ||
     Capacitor.isNativePlatform();
+
+  let capFallbackError: string | undefined;
 
   if (hasCapacitorHttp) {
     try {
@@ -607,9 +919,10 @@ async function nativeExecuteRequest(
       } else if (capRes.data !== null && capRes.data !== undefined) {
         text = JSON.stringify(capRes.data);
       }
-      return { status, text, data: typeof capRes.data === 'object' ? capRes.data : undefined, url: typeof capRes.url === 'string' ? capRes.url : undefined };
+      return { status, text, data: typeof capRes.data === 'object' ? capRes.data : undefined, url: typeof capRes.url === 'string' ? capRes.url : undefined, transport: 'native_cap' };
     } catch (err: any) {
       if (err?.name === 'AbortError' || signal?.aborted) throw err;
+      capFallbackError = err?.message || String(err);
       // If CapacitorHttp threw, fall through to fetch
     }
   }
@@ -622,7 +935,12 @@ async function nativeExecuteRequest(
   try {
     const res = await fetch(targetUrl, { signal: controller.signal, headers });
     const text = await res.text();
-    return { status: res.status, text, url: res.url };
+    return { status: res.status, text, url: res.url, transport: 'native_fetch', capFallbackError };
+  } catch (fetchErr: any) {
+    if (capFallbackError && fetchErr && typeof fetchErr === 'object') {
+      fetchErr.message = `cap=${capFallbackError}; fetch=${fetchErr.message || String(fetchErr)}`;
+    }
+    throw fetchErr;
   } finally {
     clearTimeout(timeoutId);
     signal?.removeEventListener('abort', onAbort);
@@ -653,11 +971,20 @@ export async function stalkerRequest(
     queryParams.JsHttpRequest = '1-xml';
   }
 
-  const canRetryAuth =
-    !_retriedAuth &&
-    Boolean(token) &&
-    queryParams.action !== 'handshake' &&
-    queryParams.action !== 'get_profile';
+  const actionName = String(queryParams.action || 'unknown');
+  const typeName = String(queryParams.type || 'unknown');
+  const canRetryAuth = !_retriedAuth && actionName !== 'handshake';
+  const diagKey = `${cleanPortal}|${cleanMac}`;
+  const isDiagTargetAction =
+    actionName === 'handshake' || actionName === 'get_profile' || actionName === 'get_main_info';
+  const diagCollector = isDiagTargetAction ? activeAuthDiagCollectors.get(diagKey) : undefined;
+  const diagStepKey = `${typeName}/${actionName}`;
+  const pushDiagAttempt = (attempt: StalkerDiagAttemptInfo) => {
+    if (!diagCollector) return;
+    const list = diagCollector.pendingAttemptsByAction.get(diagStepKey) || [];
+    list.push(attempt);
+    diagCollector.pendingAttemptsByAction.set(diagStepKey, list);
+  };
 
   if (isNativeApp()) {
     const candidates = buildStalkerCandidateEndpoints(cleanPortal);
@@ -703,20 +1030,49 @@ export async function stalkerRequest(
       if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
       const qs = new URLSearchParams(queryParams).toString();
       const targetUrl = `${endpoint}${endpoint.includes('?') ? '&' : '?'}${qs}`;
+      const epPath = sanitizeEndpointPath(endpoint);
 
       try {
-        const { status, text, data, url: responseUrl } = await nativeExecuteRequest(targetUrl, buildHeaders(), timeoutMs, signal, cookieSessionKey);
+        const { status, text, data, url: responseUrl, transport, capFallbackError } = await nativeExecuteRequest(targetUrl, buildHeaders(), timeoutMs, signal, cookieSessionKey);
         if ((status === 401 || isStalkerAuthFailureText(text)) && canRetryAuth) {
+          pushDiagAttempt({
+            endpointPath: epPath,
+            transport: transport || 'native_cap',
+            httpStatus: status,
+            ok: false,
+            jsonParsed: false,
+            nonJsonReason: isStalkerAuthFailureText(text) ? 'auth_failure_text' : `http_${status}`,
+            error: capFallbackError ? scrubSensitiveText(capFallbackError, { mac: cleanMac, token, portalUrl: cleanPortal }) : undefined
+          });
           const fresh = await authenticateStalkerPortal(cleanPortal, cleanMac, true, signal);
           if (fresh.ok && fresh.token) {
             return stalkerRequest(portalUrl, macAddress, params, fresh.token, signal, true);
           }
         }
         const parsed = (data && typeof data === 'object') ? data : parseJsonLenient(text);
-        if (status >= 200 && status < 300 && parsed !== null) {
+        const isSuccess = status >= 200 && status < 300 && parsed !== null;
+        if (diagCollector) {
+          let nonJsonReason: string | undefined;
+          if (!isSuccess && parsed === null) {
+            if (isStalkerAuthFailureText(text)) nonJsonReason = 'auth_failure_text';
+            else if (!text || !text.trim()) nonJsonReason = 'empty_body';
+            else if (/<!DOCTYPE|<html/i.test(text)) nonJsonReason = 'html_response';
+            else nonJsonReason = `unparseable_text(len=${text.length})`;
+          }
+          pushDiagAttempt({
+            endpointPath: epPath,
+            transport: transport || 'native_cap',
+            httpStatus: status,
+            ok: isSuccess,
+            jsonParsed: parsed !== null,
+            nonJsonReason,
+            error: capFallbackError ? scrubSensitiveText(`cap_fallback: ${capFallbackError}`, { mac: cleanMac, token, portalUrl: cleanPortal }) : undefined
+          });
+        }
+        if (isSuccess) {
           const landedUrl = responseUrl || targetUrl;
-const resolvedEndpoint = landedUrl.split('?')[0].replace(/\/+$/, '');
-nativeEndpointCache.set(cacheEpKey, resolvedEndpoint || endpoint);
+          const resolvedEndpoint = landedUrl.split('?')[0].replace(/\/+$/, '');
+          nativeEndpointCache.set(cacheEpKey, resolvedEndpoint || endpoint);
           return parsed;
         }
         if (getStatusPriority(status) > getStatusPriority(lastStatus)) {
@@ -725,12 +1081,20 @@ nativeEndpointCache.set(cacheEpKey, resolvedEndpoint || endpoint);
         if (status === 429) {
           break;
         }
-        // Invalidate cached endpoint if it did not return valid JSON
         if (cachedEp && endpoint === cachedEp) {
           nativeEndpointCache.delete(cacheEpKey);
         }
       } catch (err: any) {
         if (signal?.aborted) throw err;
+        if (diagCollector) {
+          pushDiagAttempt({
+            endpointPath: epPath,
+            transport: 'native_cap',
+            ok: false,
+            jsonParsed: false,
+            error: scrubSensitiveText(err?.message || String(err), { mac: cleanMac, token, portalUrl: cleanPortal })
+          });
+        }
         if (cachedEp && endpoint === cachedEp) {
           nativeEndpointCache.delete(cacheEpKey);
         }
@@ -770,6 +1134,26 @@ nativeEndpointCache.set(cacheEpKey, resolvedEndpoint || endpoint);
     });
     const text = await res.text();
     const parsed = parseJsonLenient(text);
+    if (diagCollector) {
+      let nonJsonReason: string | undefined;
+      if (parsed === null) {
+        if (isStalkerAuthFailureText(text)) nonJsonReason = 'auth_failure_text';
+        else if (!text || !text.trim()) nonJsonReason = 'empty_body';
+        else if (/<!DOCTYPE|<html/i.test(text)) nonJsonReason = 'html_response';
+        else nonJsonReason = `unparseable_text(len=${text.length})`;
+      }
+      pushDiagAttempt({
+        endpointPath: sanitizeEndpointPath(proxyUrl),
+        transport: 'web_proxy',
+        httpStatus: res.status,
+        ok: res.ok && parsed !== null,
+        jsonParsed: parsed !== null,
+        nonJsonReason,
+        error: !res.ok && parsed?.error
+          ? scrubSensitiveText(parsed.error, { mac: cleanMac, token, portalUrl: cleanPortal })
+          : undefined
+      });
+    }
     if ((res.status === 401 || isStalkerAuthFailureText(text) || parsed?.error === 'Authorization failed.') && canRetryAuth) {
       const fresh = await authenticateStalkerPortal(cleanPortal, cleanMac, true, signal);
       if (fresh.ok && fresh.token) {
@@ -783,6 +1167,23 @@ nativeEndpointCache.set(cacheEpKey, resolvedEndpoint || endpoint);
       throw new Error('Invalid JSON response from Stalker Portal');
     }
     return parsed;
+  } catch (err: any) {
+    if (err?.name === 'AbortError' || signal?.aborted) throw err;
+    if (diagCollector) {
+      const alreadyLogged = (diagCollector.pendingAttemptsByAction.get(diagStepKey) || []).some(
+        (a) => a.httpStatus !== undefined
+      );
+      if (!alreadyLogged) {
+        pushDiagAttempt({
+          endpointPath: sanitizeEndpointPath(proxyUrl),
+          transport: 'web_proxy',
+          ok: false,
+          jsonParsed: false,
+          error: scrubSensitiveText(err?.message || String(err), { mac: cleanMac, token, portalUrl: cleanPortal })
+        });
+      }
+    }
+    throw err;
   } finally {
     clearTimeout(timeoutId);
     signal?.removeEventListener('abort', onAbort);
@@ -1036,21 +1437,136 @@ export async function authenticateStalkerPortal(
 
   let runAuth: Promise<StalkerAuthResult> | undefined = undefined;
   runAuth = (async (): Promise<StalkerAuthResult> => {
+    const diagCollector: ActiveAuthDiagCollector = {
+      secrets: { mac: cleanMac, portalUrl: cleanPortal },
+      steps: [],
+      pendingAttemptsByAction: new Map()
+    };
+    activeAuthDiagCollectors.set(cacheKey, diagCollector);
+
+    const recordDiagStep = (
+      typeParam: string,
+      actionParam: string,
+      payload: any,
+      errorMsg: string | undefined,
+      executed: boolean
+    ): string | null => {
+      const stepKey = `${typeParam}/${actionParam}`;
+      const attempts = diagCollector.pendingAttemptsByAction.get(stepKey) || [];
+      diagCollector.pendingAttemptsByAction.delete(stepKey);
+      const lastAttempt = attempts[attempts.length - 1];
+      const httpStatus = attempts.find((a) => a.ok)?.httpStatus ?? lastAttempt?.httpStatus;
+
+      if (!executed) {
+        diagCollector.steps.push({
+          step: stepKey,
+          typeParam,
+          actionParam,
+          executed: false,
+          success: false,
+          attempts: [],
+          fields: [],
+          expiryCandidates: [],
+          extractedExpiry: null,
+          parseReasonIfEmpty: 'skipped_because_earlier_step_extracted_expiry'
+        });
+        return null;
+      }
+
+      const inspected = payload !== null && payload !== undefined
+        ? inspectStalkerPayloadForDiag(payload)
+        : { fields: [], expiryCandidates: [], extractedExpiry: null };
+
+      let parseReasonIfEmpty: string | undefined;
+      if (!inspected.extractedExpiry) {
+        if (errorMsg) {
+          parseReasonIfEmpty = `request_failed: ${errorMsg}`;
+        } else if (payload === null || payload === undefined) {
+          parseReasonIfEmpty = 'response_payload_null_or_unparseable';
+        } else if (inspected.expiryCandidates.length === 0) {
+          parseReasonIfEmpty = 'no_expiry_or_date_like_fields_found_in_response';
+        } else {
+          const verdicts = Array.from(new Set(inspected.expiryCandidates.map((c) => `${c.path}:${c.verdict}`)));
+          parseReasonIfEmpty = verdicts.join('; ');
+        }
+      }
+
+      diagCollector.steps.push({
+        step: stepKey,
+        typeParam,
+        actionParam,
+        executed: true,
+        success: !errorMsg && payload !== null && payload !== undefined,
+        httpStatus,
+        error: errorMsg ? scrubSensitiveText(errorMsg, diagCollector.secrets) : undefined,
+        attempts,
+        fields: inspected.fields,
+        expiryCandidates: inspected.expiryCandidates,
+        extractedExpiry: inspected.extractedExpiry,
+        parseReasonIfEmpty
+      });
+      return inspected.extractedExpiry;
+    };
+
+    const finalizeAndPersistDiag = (finalAuthOk: boolean, finalExp: string | null, authError?: string) => {
+      if (activeAuthDiagCollectors.get(cacheKey) === diagCollector) {
+        activeAuthDiagCollectors.delete(cacheKey);
+      }
+      const summaryReasons: string[] = [];
+      for (const st of diagCollector.steps) {
+        if (!st.executed) continue;
+        if (!st.success) {
+          summaryReasons.push(`${st.step} FAILED (HTTP ${st.httpStatus ?? 'N/A'}): ${st.error || 'unknown error'}`);
+        } else if (st.extractedExpiry) {
+          summaryReasons.push(`${st.step} extracted expiry (${st.extractedExpiry})`);
+        } else if (st.expiryCandidates.length > 0) {
+          const unaccepted = st.expiryCandidates.map((c) => `${c.path} [${c.format}] -> ${c.verdict}`);
+          summaryReasons.push(`${st.step} OK but expiry not extracted: ${unaccepted.join(', ')}`);
+        } else {
+          summaryReasons.push(`${st.step} OK (HTTP ${st.httpStatus ?? 200}, ${st.fields.length} fields) -> no expiry/date field present`);
+        }
+      }
+      saveStalkerDiagnosticReport({
+        reportVersion: 1,
+        generatedAt: new Date().toISOString(),
+        platform: isNativeApp() ? 'native' : 'web',
+        finalAuthOk,
+        finalExtractedExpiry: finalExp,
+        authError: authError ? scrubSensitiveText(authError, diagCollector.secrets) : undefined,
+        summaryReasons,
+        steps: diagCollector.steps
+      });
+    };
+
     try {
-      const handshakeData = await stalkerRequest(
-        cleanPortal,
-        cleanMac,
-        { type: 'stb', action: 'handshake', token: '', prehash: '0' },
-        undefined,
-        signal
-      );
+      let handshakeData: any = null;
+      let handshakeErr: string | undefined;
+      try {
+        handshakeData = await stalkerRequest(
+          cleanPortal,
+          cleanMac,
+          { type: 'stb', action: 'handshake', token: '', prehash: '0' },
+          undefined,
+          signal
+        );
+      } catch (err: any) {
+        if (err?.name === 'AbortError' || signal?.aborted) throw err;
+        handshakeErr = err?.message || String(err);
+        recordDiagStep('stb', 'handshake', null, handshakeErr, true);
+        throw err;
+      }
 
       const token = handshakeData?.js?.token ? String(handshakeData.js.token).trim() : '';
+      if (token) diagCollector.secrets.token = token;
+      recordDiagStep('stb', 'handshake', handshakeData, handshakeErr, true);
+
       if (!token) {
+        const msg = 'فشلت المصادقة مع البوابة أو عنوان MAC مرفوض';
+        finalizeAndPersistDiag(false, null, msg);
         return {
           ok: false,
           token: '',
-          error: 'فشلت المصادقة مع البوابة أو عنوان MAC مرفوض'
+          error: msg
         };
       }
 
@@ -1064,6 +1580,8 @@ export async function authenticateStalkerPortal(
         uid: deviceId,
         random: randomVal
       });
+
+      let profileErr: string | undefined;
       const profileData = await stalkerRequest(
         cleanPortal,
         cleanMac,
@@ -1088,7 +1606,12 @@ export async function authenticateStalkerPortal(
         },
         token,
         signal
-      ).catch(() => null);
+      ).catch((err: any) => {
+        if (err?.name === 'AbortError' || signal?.aborted) throw err;
+        profileErr = err?.message || String(err);
+        return null;
+      });
+      recordDiagStep('stb', 'get_profile', profileData, profileErr, true);
 
       const profileJs = profileData?.js;
       // Note: In Stalker/Ministra (xpcom.common.js), status === 0 is ACTIVE, status === 1 is BLOCKED/CUT OFF.
@@ -1105,14 +1628,16 @@ export async function authenticateStalkerPortal(
             profileJs.blocked !== false)
         );
       if (isExplicitlyBlocked) {
+        const blockMsg = String(profileJs?.block_msg || 'الحساب محظور أو غير مصرح له على هذه البوابة');
+        finalizeAndPersistDiag(false, null, blockMsg);
         return {
           ok: false,
           token: '',
-          error: String(profileJs?.block_msg || 'الحساب محظور أو غير مصرح له على هذه البوابة')
+          error: blockMsg
         };
       }
 
-      // Extract genuine expiry date strictly
+      // Extract genuine expiry date strictly (original auth/fallback sequence)
       let expDate: string | null =
         extractStalkerExpiryDate(profileJs) ||
         extractStalkerExpiryDate(profileData) ||
@@ -1120,8 +1645,10 @@ export async function authenticateStalkerPortal(
         extractStalkerExpiryDate(handshakeData);
 
       if (!expDate) {
+        let accErr: string | undefined;
+        let accData: any = null;
         try {
-          const accData = await stalkerRequest(
+          accData = await stalkerRequest(
             cleanPortal,
             cleanMac,
             { type: 'account_info', action: 'get_main_info' },
@@ -1129,12 +1656,20 @@ export async function authenticateStalkerPortal(
             signal
           );
           expDate = extractStalkerExpiryDate(accData?.js) || extractStalkerExpiryDate(accData);
-        } catch {}
+        } catch (err: any) {
+          if (err?.name === 'AbortError' || signal?.aborted) throw err;
+          accErr = err?.message || String(err);
+        }
+        recordDiagStep('account_info', 'get_main_info', accData, accErr, true);
+      } else {
+        recordDiagStep('account_info', 'get_main_info', null, undefined, false);
       }
 
       if (!expDate) {
+        let stbMainErr: string | undefined;
+        let stbMainData: any = null;
         try {
-          const stbMainData = await stalkerRequest(
+          stbMainData = await stalkerRequest(
             cleanPortal,
             cleanMac,
             { type: 'stb', action: 'get_main_info' },
@@ -1142,60 +1677,16 @@ export async function authenticateStalkerPortal(
             signal
           );
           expDate = extractStalkerExpiryDate(stbMainData?.js) || extractStalkerExpiryDate(stbMainData);
-        } catch {}
+        } catch (err: any) {
+          if (err?.name === 'AbortError' || signal?.aborted) throw err;
+          stbMainErr = err?.message || String(err);
+        }
+        recordDiagStep('stb', 'get_main_info', stbMainData, stbMainErr, true);
+      } else {
+        recordDiagStep('stb', 'get_main_info', null, undefined, false);
       }
 
-      if (!expDate) {
-        try {
-          const accData2 = await stalkerRequest(
-            cleanPortal,
-            cleanMac,
-            { type: 'stb', action: 'get_account_info' },
-            token,
-            signal
-          );
-          expDate = extractStalkerExpiryDate(accData2?.js) || extractStalkerExpiryDate(accData2);
-        } catch {}
-      }
-
-      if (!expDate) {
-        try {
-          const accData3 = await stalkerRequest(
-            cleanPortal,
-            cleanMac,
-            { type: 'account_info', action: 'get_profile' },
-            token,
-            signal
-          );
-          expDate = extractStalkerExpiryDate(accData3?.js) || extractStalkerExpiryDate(accData3);
-        } catch {}
-      }
-
-      if (!expDate) {
-        try {
-          const accData4 = await stalkerRequest(
-            cleanPortal,
-            cleanMac,
-            { type: 'user_profile', action: 'get' },
-            token,
-            signal
-          );
-          expDate = extractStalkerExpiryDate(accData4?.js) || extractStalkerExpiryDate(accData4);
-        } catch {}
-      }
-
-      if (!expDate) {
-        try {
-          const accData5 = await stalkerRequest(
-            cleanPortal,
-            cleanMac,
-            { type: 'stb', action: 'get_settings' },
-            token,
-            signal
-          );
-          expDate = extractStalkerExpiryDate(accData5?.js) || extractStalkerExpiryDate(accData5);
-        } catch {}
-      }
+      finalizeAndPersistDiag(true, expDate || null);
 
       tokenCache.set(cacheKey, {
         token,
@@ -1212,12 +1703,17 @@ export async function authenticateStalkerPortal(
       };
     } catch (err: any) {
       if (err?.name === 'AbortError' || signal?.aborted) throw err;
+      const errMsg = err?.message || 'تعذر الاتصال ببوابة Stalker';
+      finalizeAndPersistDiag(false, null, errMsg);
       return {
         ok: false,
         token: '',
-        error: err?.message || 'تعذر الاتصال ببوابة Stalker'
+        error: errMsg
       };
     } finally {
+      if (activeAuthDiagCollectors.get(cacheKey) === diagCollector) {
+        activeAuthDiagCollectors.delete(cacheKey);
+      }
       if (inflightAuthCache.get(cacheKey) === runAuth) {
         inflightAuthCache.delete(cacheKey);
       }
@@ -1228,6 +1724,26 @@ export async function authenticateStalkerPortal(
     inflightAuthCache.set(cacheKey, runAuth);
   }
   return runAuth;
+}
+
+export async function runStalkerExpiryDiagnostic(
+  portalUrl: string,
+  macAddress: string,
+  signal?: AbortSignal
+): Promise<StalkerDiagnosticReport> {
+  await authenticateStalkerPortal(portalUrl, macAddress, true, signal);
+  const saved = getStalkerDiagnosticReportData();
+  if (saved) return saved;
+  return {
+    reportVersion: 1,
+    generatedAt: new Date().toISOString(),
+    platform: isNativeApp() ? 'native' : 'web',
+    finalAuthOk: false,
+    finalExtractedExpiry: null,
+    authError: 'No diagnostic report generated',
+    summaryReasons: ['Diagnostic did not produce output'],
+    steps: []
+  };
 }
 
 export async function ensureStalkerToken(
@@ -2352,7 +2868,12 @@ export function mapStalkerVodOrSeriesItem(
   portalUrl: string,
   catMap: Map<string, string>,
   mediaType: 'movie' | 'series',
-  fallbackCategoryId?: string
+  fallbackCategoryId?: string,
+  precomputed?: {
+    origin: string;
+    isStalkerPortalPath: boolean;
+    headers: { 'User-Agent': string; 'X-User-Agent': string; Referer: string };
+  }
 ): StalkerMediaItem {
   const sid = String(item.id ?? item.video_id ?? `${mediaType}_${idx}`).trim();
   const primaryCat =
@@ -2382,7 +2903,9 @@ export function mapStalkerVodOrSeriesItem(
     item.image ??
     item.backdrop_path ??
     item.poster_path;
-  const poster = resolveStalkerLogo(rawPoster, portalUrl);
+  const poster = precomputed
+    ? resolveStalkerLogo(rawPoster, portalUrl, precomputed.origin, precomputed.isStalkerPortalPath)
+    : resolveStalkerLogo(rawPoster, portalUrl);
   const cmdStr = String(
     item.cmd ||
     item.url ||
@@ -2390,15 +2913,18 @@ export function mapStalkerVodOrSeriesItem(
     ''
   ).trim();
 
-  let origin = '';
-  try {
-    origin = new URL(normalizeStalkerPortalUrl(portalUrl)).origin;
-  } catch {}
-  const stalkerHeaders = {
-    'User-Agent': STALKER_USER_AGENT,
-    'X-User-Agent': STALKER_X_USER_AGENT,
-    'Referer': `${origin || portalUrl}/c/`
-  };
+  let stalkerHeaders = precomputed?.headers;
+  if (!stalkerHeaders) {
+    let origin = '';
+    try {
+      origin = new URL(normalizeStalkerPortalUrl(portalUrl)).origin;
+    } catch {}
+    stalkerHeaders = {
+      'User-Agent': STALKER_USER_AGENT,
+      'X-User-Agent': STALKER_X_USER_AGENT,
+      'Referer': `${origin || portalUrl}/c/`
+    };
+  }
 
   return {
     stream_id: sid,
@@ -2588,10 +3114,10 @@ class AdaptiveConcurrencyController {
   private successStreak = 0;
   cooldownUntil = 0;
 
-  constructor(baseGlobal = 12, baseCategory = 4, basePerCat = 2) {
+  constructor(baseGlobal = 16, baseCategory = 6, basePerCat = 4) {
     this.baseGlobal = Math.max(1, Math.min(24, Math.floor(baseGlobal)));
-    this.baseCategory = Math.max(1, Math.min(8, Math.floor(baseCategory)));
-    this.basePerCat = Math.max(1, Math.min(4, Math.floor(basePerCat)));
+    this.baseCategory = Math.max(1, Math.min(12, Math.floor(baseCategory)));
+    this.basePerCat = Math.max(1, Math.min(6, Math.floor(basePerCat)));
     this.currentGlobal = this.baseGlobal;
     this.currentCategory = this.baseCategory;
     this.currentPerCat = this.basePerCat;
@@ -2726,13 +3252,69 @@ export async function fetchStalkerVodAndSeriesCatalog(
   const signal = options.signal;
   const resumeState = options.resumeState;
   const vodCategoryIds = options.vodCategoryIds ?? new Set(vodCategories.map((c) => c.category_id));
+  const cleanPortal = normalizeStalkerPortalUrl(portalUrl);
+  const cleanMac = normalizeStalkerMac(macAddress);
+  const vodCacheKey = `${cleanPortal}|${cleanMac}|vod`;
+  const seriesCacheKey = `${cleanPortal}|${cleanMac}|series`;
+
+  // Fast memory cache hit when not resuming an interrupted partial extraction
+  const hasResumeProgress = Boolean(
+    resumeState?.vod?.wildcardCompleted ||
+    resumeState?.series?.wildcardCompleted ||
+    (resumeState?.vod?.seenIds && (Array.isArray(resumeState.vod.seenIds) ? resumeState.vod.seenIds.length > 0 : resumeState.vod.seenIds.size > 0)) ||
+    (resumeState?.series?.seenIds && (Array.isArray(resumeState.series.seenIds) ? resumeState.series.seenIds.length > 0 : resumeState.series.seenIds.size > 0))
+  );
+  if (!hasResumeProgress) {
+    const cachedVod = includeVod ? vodListCache.get(vodCacheKey) : undefined;
+    const cachedSer = includeSeries ? seriesListCache.get(seriesCacheKey) : undefined;
+    const vodHit = !includeVod || Boolean(cachedVod && cachedVod.expiresAt > Date.now() && cachedVod.completeness.isComplete && (cachedVod.movies.length > 0 || cachedVod.hybridSeries.length > 0));
+    const serHit = !includeSeries || Boolean(cachedSer && cachedSer.expiresAt > Date.now() && cachedSer.completeness.isComplete && cachedSer.series.length > 0);
+    if (vodHit && serHit && (includeVod || includeSeries)) {
+      if (includeVod && cachedVod && options.onVodBatch) {
+        await options.onVodBatch(cachedVod.movies, cachedVod.hybridSeries, cachedVod.movies.length + cachedVod.hybridSeries.length);
+      }
+      if (includeSeries && cachedSer && options.onSeriesBatch) {
+        await options.onSeriesBatch(cachedSer.series, cachedSer.series.length);
+      }
+      const emptyCompleteness: StalkerCollectionCompleteness = {
+        isComplete: true,
+        usedWildcardOnly: false,
+        totalReported: 0,
+        extractedCount: 0,
+        failedCategories: [],
+        confirmedEmptyCategories: [],
+        populatedCategoriesCount: 0
+      };
+      return {
+        movies: includeVod && cachedVod ? cachedVod.movies : [],
+        hybridSeries: includeVod && cachedVod ? cachedVod.hybridSeries : [],
+        series: includeSeries && cachedSer ? cachedSer.series : [],
+        vodCompleteness: includeVod && cachedVod ? cachedVod.completeness : emptyCompleteness,
+        seriesCompleteness: includeSeries && cachedSer ? cachedSer.completeness : emptyCompleteness
+      };
+    }
+  }
+
+  let precomputedOrigin = '';
+  try {
+    precomputedOrigin = new URL(cleanPortal).origin;
+  } catch {}
+  const precomputedItemMeta = {
+    origin: precomputedOrigin,
+    isStalkerPortalPath: portalUrl.toLowerCase().includes('stalker_portal'),
+    headers: {
+      'User-Agent': STALKER_USER_AGENT,
+      'X-User-Agent': STALKER_X_USER_AGENT,
+      'Referer': `${precomputedOrigin || portalUrl}/c/`
+    }
+  };
 
   const configuredGlobal =
-    options.globalConcurrencyLimit ?? Math.max(1, Math.min(24, getStalkerExtractionConcurrency() || 12));
+    options.globalConcurrencyLimit ?? Math.max(1, Math.min(24, getStalkerExtractionConcurrency() || 16));
   const adaptive = new AdaptiveConcurrencyController(
     configuredGlobal,
-    options.categoryConcurrencyLimit ?? 4,
-    options.perCategoryPageConcurrencyLimit ?? 2
+    options.categoryConcurrencyLimit ?? 6,
+    options.perCategoryPageConcurrencyLimit ?? 4
   );
 
   const vodCatMap = new Map(vodCategories.map((c) => [c.category_id, c.category_name]));
@@ -2749,6 +3331,8 @@ export async function fetchStalkerVodAndSeriesCatalog(
 
   const vodPopulatedCatIds = new Set<string>();
   const seriesPopulatedCatIds = new Set<string>();
+  const collectedVodByCat = new Map<string, number>();
+  const collectedSeriesByCat = new Map<string, number>();
   const vodAuditMap = new Map<string, StalkerCategoryAudit>();
   const seriesAuditMap = new Map<string, StalkerCategoryAudit>();
 
@@ -2757,8 +3341,23 @@ export async function fetchStalkerVodAndSeriesCatalog(
   let wildcardFirstSigVod = '';
   let wildcardFirstSigSeries = '';
 
-  // Single Consumer: strictly serialized dedup, deterministic orderIndex, buffered progressive flush & checkpoint updates
-  let consumerChain: Promise<void> = Promise.resolve();
+  // Single Consumer: fast synchronous in-memory dedup/mapping, decoupled async DB emission pipeline!
+  let batchEmitChain: Promise<void> = Promise.resolve();
+  let pendingBatchCallbacks = 0;
+  const scheduleBatchEmit = async (fn: () => Promise<void> | void) => {
+    pendingBatchCallbacks++;
+    batchEmitChain = batchEmitChain.then(async () => {
+      try {
+        await fn();
+      } finally {
+        pendingBatchCallbacks = Math.max(0, pendingBatchCallbacks - 1);
+      }
+    });
+    if (pendingBatchCallbacks >= 12) {
+      await batchEmitChain;
+    }
+  };
+
   const isKnownVodCat = (cid: string) =>
     vodCategories.length === 0 ? true : (cid !== 'uncategorized' && vodCatMap.has(cid));
   const isKnownSeriesCat = (cid: string) =>
@@ -2801,7 +3400,7 @@ export async function fetchStalkerVodAndSeriesCatalog(
           (Array.isArray(item?.series) && item.series.length > 0);
 
         if (isSer) {
-          const mapped = mapStalkerVodOrSeriesItem(item, deterministicOrder, portalUrl, vodCatMap, 'series', opts.fallbackCatId);
+          const mapped = mapStalkerVodOrSeriesItem(item, deterministicOrder, portalUrl, vodCatMap, 'series', opts.fallbackCatId, precomputedItemMeta);
           mapped.stream_id = getTrueStalkerItemId(item, mapped.stream_id);
           mapped.series_id = mapped.stream_id;
           if (mapped.category_id && mapped.category_id !== 'uncategorized') {
@@ -2821,6 +3420,9 @@ export async function fetchStalkerVodAndSeriesCatalog(
             pending.orderIndex = mapped.orderIndex;
             if (!hybridById.has(pending.stream_id)) {
               hybridById.set(pending.stream_id, pending);
+              if (pending.category_id && pending.category_id !== 'uncategorized') {
+                collectedVodByCat.set(pending.category_id, (collectedVodByCat.get(pending.category_id) || 0) + 1);
+              }
               hybridBatch.push(pending);
               matchedCount++;
             }
@@ -2836,6 +3438,9 @@ export async function fetchStalkerVodAndSeriesCatalog(
               }
             } else {
               hybridById.set(mapped.stream_id, mapped);
+              if (mapped.category_id && mapped.category_id !== 'uncategorized') {
+                collectedVodByCat.set(mapped.category_id, (collectedVodByCat.get(mapped.category_id) || 0) + 1);
+              }
               hybridBatch.push(mapped);
               matchedCount++;
             }
@@ -2847,7 +3452,7 @@ export async function fetchStalkerVodAndSeriesCatalog(
             matchedCount++;
           }
         } else {
-          const mapped = mapStalkerVodOrSeriesItem(item, deterministicOrder, portalUrl, vodCatMap, 'movie', opts.fallbackCatId);
+          const mapped = mapStalkerVodOrSeriesItem(item, deterministicOrder, portalUrl, vodCatMap, 'movie', opts.fallbackCatId, precomputedItemMeta);
           mapped.stream_id = getTrueStalkerItemId(item, mapped.stream_id);
           if (mapped.category_id && mapped.category_id !== 'uncategorized') {
             vodPopulatedCatIds.add(mapped.category_id);
@@ -2866,6 +3471,9 @@ export async function fetchStalkerVodAndSeriesCatalog(
             pending.orderIndex = mapped.orderIndex;
             if (!moviesById.has(pending.stream_id)) {
               moviesById.set(pending.stream_id, pending);
+              if (pending.category_id && pending.category_id !== 'uncategorized') {
+                collectedVodByCat.set(pending.category_id, (collectedVodByCat.get(pending.category_id) || 0) + 1);
+              }
               moviesBatch.push(pending);
               matchedCount++;
             }
@@ -2881,6 +3489,9 @@ export async function fetchStalkerVodAndSeriesCatalog(
               }
             } else {
               moviesById.set(mapped.stream_id, mapped);
+              if (mapped.category_id && mapped.category_id !== 'uncategorized') {
+                collectedVodByCat.set(mapped.category_id, (collectedVodByCat.get(mapped.category_id) || 0) + 1);
+              }
               moviesBatch.push(mapped);
               matchedCount++;
             }
@@ -2895,7 +3506,8 @@ export async function fetchStalkerVodAndSeriesCatalog(
       }
 
       if (options.onVodBatch && (moviesBatch.length > 0 || hybridBatch.length > 0)) {
-        await options.onVodBatch(moviesBatch, hybridBatch, vodMaxExpected || undefined);
+        const expSnapshot = vodMaxExpected || undefined;
+        await scheduleBatchEmit(() => options.onVodBatch!(moviesBatch, hybridBatch, expSnapshot));
       }
     } else {
       if (opts.totalExpected && opts.totalExpected > seriesMaxExpected) {
@@ -2920,7 +3532,7 @@ export async function fetchStalkerVodAndSeriesCatalog(
           (Math.max(0, opts.catOrderIdx) * 100000) +
           (Math.max(0, opts.logicalPage - 1) * Math.max(1, opts.perPage)) +
           i;
-        const mapped = mapStalkerVodOrSeriesItem(item, deterministicOrder, portalUrl, seriesCatMap, 'series', opts.fallbackCatId);
+        const mapped = mapStalkerVodOrSeriesItem(item, deterministicOrder, portalUrl, seriesCatMap, 'series', opts.fallbackCatId, precomputedItemMeta);
         mapped.stream_id = getTrueStalkerItemId(item, mapped.stream_id);
         mapped.series_id = mapped.stream_id;
         if (mapped.category_id && mapped.category_id !== 'uncategorized') {
@@ -2940,6 +3552,9 @@ export async function fetchStalkerVodAndSeriesCatalog(
           pending.orderIndex = mapped.orderIndex;
           if (!seriesById.has(pending.stream_id)) {
             seriesById.set(pending.stream_id, pending);
+            if (pending.category_id && pending.category_id !== 'uncategorized') {
+              collectedSeriesByCat.set(pending.category_id, (collectedSeriesByCat.get(pending.category_id) || 0) + 1);
+            }
             seriesBatch.push(pending);
             matchedCount++;
           }
@@ -2955,6 +3570,9 @@ export async function fetchStalkerVodAndSeriesCatalog(
             }
           } else {
             seriesById.set(mapped.stream_id, mapped);
+            if (mapped.category_id && mapped.category_id !== 'uncategorized') {
+              collectedSeriesByCat.set(mapped.category_id, (collectedSeriesByCat.get(mapped.category_id) || 0) + 1);
+            }
             seriesBatch.push(mapped);
             matchedCount++;
           }
@@ -2968,7 +3586,8 @@ export async function fetchStalkerVodAndSeriesCatalog(
       }
 
       if (options.onSeriesBatch && seriesBatch.length > 0) {
-        await options.onSeriesBatch(seriesBatch, seriesMaxExpected || undefined);
+        const expSnapshot = seriesMaxExpected || undefined;
+        await scheduleBatchEmit(() => options.onSeriesBatch!(seriesBatch, expSnapshot));
       }
     }
 
@@ -2985,28 +3604,7 @@ export async function fetchStalkerVodAndSeriesCatalog(
     return matchedCount;
   };
 
-  const enqueueConsumer = (
-    section: 'movie' | 'series',
-    pageItems: any[],
-    opts: {
-      fallbackCatId?: string;
-      catOrderIdx: number;
-      logicalPage: number;
-      perPage: number;
-      totalExpected?: number;
-      deferUncatInWildcard?: boolean;
-      onlySeriesFlag?: boolean;
-      inVodFallback?: boolean;
-      recordPageCheckpoint?: boolean;
-    }
-  ): Promise<number> => {
-    const taskPromise = consumerChain.then(() => consumePageItemsSync(section, pageItems, opts));
-    consumerChain = taskPromise.then(() => {}, () => {});
-    return taskPromise;
-  };
-
-  // Shared Worker Pool engine: executes queued tasks with global=12, cat=4, perCatPage=2,
-  // Adaptive Concurrency, and Exponential Backoff AFTER releasing the worker slot!
+  // Shared Worker Pool engine: executes queued tasks with adaptive concurrency and backoff
   const runSharedTaskPool = async (initialTasks: SharedPoolPageTask[]) => {
     if (initialTasks.length === 0) return { failedPagesByCatKey: new Map<string, Set<number>>(), completedCountByCatKey: new Map<string, number>(), abortedCats: new Set<string>() };
 
@@ -3110,10 +3708,7 @@ export async function fetchStalkerVodAndSeriesCatalog(
     };
 
     const workerCount = adaptive.baseGlobal;
-    const workers = Array.from({ length: workerCount }, async (_, wIdx) => {
-      if (wIdx > 0) {
-        await new Promise((r) => setTimeout(r, Math.min(90, wIdx * 6)));
-      }
+    const workers = Array.from({ length: workerCount }, async () => {
       while (true) {
         if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
         await waitWhileStalkerPaused(signal);
@@ -3213,7 +3808,7 @@ export async function fetchStalkerVodAndSeriesCatalog(
 
           trailingEmptyCounts.delete(task.categoryKey);
           if (requestItems.length > 0) {
-            const matched = await enqueueConsumer(task.section, requestItems, {
+            const matched = await consumePageItemsSync(task.section, requestItems, {
               fallbackCatId: task.isWildcard ? undefined : task.categoryId,
               catOrderIdx: task.catOrderIdx,
               logicalPage: task.logicalPage,
@@ -3263,15 +3858,10 @@ export async function fetchStalkerVodAndSeriesCatalog(
     });
 
     await Promise.all(workers);
-    await consumerChain;
     return { failedPagesByCatKey, completedCountByCatKey, abortedCats };
   };
 
-  // Helper: fetch Page 1 (detecting 0-index vs 1-index automatically) for either Bulk Probe or Category Probe
-  const probeFirstPage = async (
-    reqType: 'vod' | 'series',
-    baseQuery: Record<string, string>
-  ): Promise<{
+  type FirstPageProbeResult = {
     ok: boolean;
     envelopeValid: boolean;
     items: any[];
@@ -3283,8 +3873,17 @@ export async function fetchStalkerVodAndSeriesCatalog(
     minExpectedPagesFromFirstCount: number;
     actualStartPage: number;
     pageOffset: number;
-  }> => {
-    const indexKey = `${normalizeStalkerPortalUrl(portalUrl)}|${reqType}`;
+  };
+
+  // Cache Page-1 probes captured during unpopulated-category checks so Phase 2 reuses them with zero duplicate HTTP calls
+  const prefetchedCatFirstPage = new Map<string, FirstPageProbeResult>();
+
+  // Helper: fetch Page 1 (detecting 0-index vs 1-index automatically) for either Bulk Probe or Category Probe
+  const probeFirstPage = async (
+    reqType: 'vod' | 'series',
+    baseQuery: Record<string, string>
+  ): Promise<FirstPageProbeResult> => {
+    const indexKey = `${cleanPortal}|${reqType}`;
     const startPageNum = zeroIndexedTypes.has(indexKey) ? 0 : 1;
 
     let firstRes: any = null;
@@ -3462,7 +4061,7 @@ export async function fetchStalkerVodAndSeriesCatalog(
         }
       }
       if (missingCatCount > first.items.length * 0.35 && first.expectedPages > 1) {
-        await enqueueConsumer(section, first.items, {
+        await consumePageItemsSync(section, first.items, {
           catOrderIdx: 0,
           logicalPage: 1,
           perPage: first.perPage,
@@ -3473,7 +4072,7 @@ export async function fetchStalkerVodAndSeriesCatalog(
       }
     }
 
-    await enqueueConsumer(section, first.items, {
+    await consumePageItemsSync(section, first.items, {
       catOrderIdx: 0,
       logicalPage: 1,
       perPage: first.perPage,
@@ -3481,7 +4080,7 @@ export async function fetchStalkerVodAndSeriesCatalog(
       deferUncatInWildcard: categories.length > 0
     });
     if (first.preFetchedLogicalPage2) {
-      await enqueueConsumer(section, first.preFetchedLogicalPage2, {
+      await consumePageItemsSync(section, first.preFetchedLogicalPage2, {
         catOrderIdx: 0,
         logicalPage: 2,
         perPage: first.perPage,
@@ -3552,7 +4151,7 @@ export async function fetchStalkerVodAndSeriesCatalog(
       return { complete: false, firstPageSig: firstSig };
     }
 
-    // Double-check unpopulated categories if any exist
+    // Double-check unpopulated categories if any exist (and cache Page-1 results for reuse if fallback occurs!)
     if (categories.length > 0) {
       const populatedSet = section === 'movie' ? vodPopulatedCatIds : seriesPopulatedCatIds;
       const unpopulated = categories.filter((c) => !populatedSet.has(c.category_id));
@@ -3560,10 +4159,10 @@ export async function fetchStalkerVodAndSeriesCatalog(
       if (unpopulated.length > 0) {
         await runWithConcurrency(
           unpopulated,
-          Math.min(4, adaptive.baseCategory),
+          Math.min(10, adaptive.baseGlobal),
           async (cat) => {
-            if (hiddenNonEmpty) return;
             const probe = await probeFirstPage(reqType, buildOrderedCategoryQuery(reqType, cat.category_id, false));
+            prefetchedCatFirstPage.set(`${section}:${reqType}:${cat.category_id}`, probe);
             if (probe.ok && probe.items.length > 0) {
               hiddenNonEmpty = true;
             }
@@ -3597,7 +4196,7 @@ export async function fetchStalkerVodAndSeriesCatalog(
     return { complete: true, firstPageSig: firstSig };
   };
 
-  // PHASE 1: Single Bulk Probe once per requested section (skip if resume checkpoint already started category mode)
+  // PHASE 1: Run Bulk Probe for VOD & Series IN PARALLEL when eligible!
   let vodComplete = !includeVod || Boolean(resumeState?.vod?.completed);
   let seriesComplete = !includeSeries || Boolean(resumeState?.series?.completed);
 
@@ -3608,26 +4207,35 @@ export async function fetchStalkerVodAndSeriesCatalog(
     resumeState?.series?.categories && Object.keys(resumeState.series.categories).length > 0
   );
 
+  const bulkTasks: Promise<void>[] = [];
   if (includeVod && !vodComplete && !vodHasCategoryResume) {
-    const bulkVod = await runBulkProbeOnce('movie', 'vod', vodCategories);
-    vodComplete = bulkVod.complete;
+    bulkTasks.push(
+      runBulkProbeOnce('movie', 'vod', vodCategories).then((r) => {
+        vodComplete = r.complete;
+      })
+    );
   }
-
   if (includeSeries && !seriesComplete && !seriesHasCategoryResume) {
-    const bulkSeries = await runBulkProbeOnce('series', 'series', seriesCategories);
-    seriesComplete = bulkSeries.complete;
+    bulkTasks.push(
+      runBulkProbeOnce('series', 'series', seriesCategories).then((r) => {
+        seriesComplete = r.complete;
+      })
+    );
+  }
+  if (bulkTasks.length > 0) {
+    await Promise.all(bulkTasks);
   }
 
-  // PHASE 2: Parallel Page-1 Probe across all incomplete categories of Movies & Series (categoryConcurrency = 4)
-  // Checks savedCount === totalReported & existing completed checkpoints, skips completed categories,
-  // and enqueues ALL remaining pages into ONE shared Worker Pool queue!
+  // PHASE 2: Parallel Page-1 Probe across all incomplete categories of Movies & Series
+  // Checks savedCount + in-session collected count === totalReported -> skips redundant Page 2..N fetches cleanly!
   const sharedPageTasks: SharedPoolPageTask[] = [];
   const expectedCountsByCatKey = new Map<string, number>();
 
+  const probeConcurrencyLimit = Math.min(12, Math.max(adaptive.baseCategory * 2, adaptive.baseGlobal));
   let activeProbeCats = 0;
   const probeSlotWaiters: Array<() => void> = [];
   const withSharedCategoryProbeSlot = async <T>(fn: () => Promise<T>): Promise<T> => {
-    while (activeProbeCats >= adaptive.baseCategory) {
+    while (activeProbeCats >= probeConcurrencyLimit) {
       await new Promise<void>((r) => probeSlotWaiters.push(r));
     }
     activeProbeCats++;
@@ -3655,10 +4263,9 @@ export async function fetchStalkerVodAndSeriesCatalog(
     let categoryFilterConfirmed = false;
     let genreProbeCount = 0;
 
-    // Probe categories 1..N obeying shared categoryConcurrency cap (=4) across Movies & Series
     await runWithConcurrency(
       categories,
-      adaptive.baseCategory,
+      probeConcurrencyLimit,
       async (cat, catOrderIdx) => withSharedCategoryProbeSlot(async () => {
         const catResume = sectionResume?.categories?.[cat.category_id];
         const savedCount = sectionResume?.savedCountByCategory?.[cat.category_id] ?? catResume?.savedCount ?? 0;
@@ -3680,7 +4287,10 @@ export async function fetchStalkerVodAndSeriesCatalog(
 
         const effectiveUseGenre = !forceVodSeriesCheck && (catResume?.useGenreParam ?? useGenreParam);
         let baseQuery = buildOrderedCategoryQuery(reqType, cat.category_id, effectiveUseGenre);
-        let first = await probeFirstPage(reqType, baseQuery);
+        const prefetchKey = `${section}:${reqType}:${cat.category_id}`;
+        const prefetched = !effectiveUseGenre && !forceVodSeriesCheck ? prefetchedCatFirstPage.get(prefetchKey) : undefined;
+        let first = prefetched || await probeFirstPage(reqType, baseQuery);
+        if (prefetched) prefetchedCatFirstPage.delete(prefetchKey);
 
         if (!forceVodSeriesCheck && !effectiveUseGenre && first.ok && first.envelopeValid && first.items.length > 0) {
           categoryFilterConfirmed = true;
@@ -3746,13 +4356,19 @@ export async function fetchStalkerVodAndSeriesCatalog(
           return;
         }
 
-        // Skip category if saved count in local DB equals portal's reported total!
-        if (savedCount > 0 && first.hasReliableTotal && savedCount === first.totalReported) {
+        // Lossless skip if saved DB count + items already collected in Phase 1 wildcard equals portal's reported total!
+        const inSessionCatCount = !forceVodSeriesCheck
+          ? (section === 'movie'
+              ? (collectedVodByCat.get(cat.category_id) || 0)
+              : (collectedSeriesByCat.get(cat.category_id) || 0))
+          : 0;
+        const totalKnownCount = savedCount + inSessionCatCount;
+        if (totalKnownCount > 0 && first.hasReliableTotal && totalKnownCount >= first.totalReported) {
           auditMap.set(cat.category_id, {
             category_id: cat.category_id,
             category_name: cat.category_name,
             status: 'complete',
-            itemsCount: savedCount,
+            itemsCount: totalKnownCount,
             failedPages: []
           });
           options.onCheckpoint?.({
@@ -3773,7 +4389,7 @@ export async function fetchStalkerVodAndSeriesCatalog(
         let catMatched = 0;
 
         if (!completedPageSet.has(1)) {
-          catMatched += await enqueueConsumer(section, first.items, {
+          catMatched += await consumePageItemsSync(section, first.items, {
             fallbackCatId: cat.category_id,
             catOrderIdx,
             logicalPage: 1,
@@ -3786,7 +4402,7 @@ export async function fetchStalkerVodAndSeriesCatalog(
         }
 
         if (first.preFetchedLogicalPage2 && !completedPageSet.has(2)) {
-          catMatched += await enqueueConsumer(section, first.preFetchedLogicalPage2, {
+          catMatched += await consumePageItemsSync(section, first.preFetchedLogicalPage2, {
             fallbackCatId: cat.category_id,
             catOrderIdx,
             logicalPage: 2,
@@ -3937,7 +4553,6 @@ export async function fetchStalkerVodAndSeriesCatalog(
 
   // PHASE 3: Shared Task Queue + Shared Worker Pool for ALL remaining Movies & Series pages simultaneously!
   if (sharedPageTasks.length > 0) {
-    // Interleave Movies and Series tasks smoothly so both catalogs populate progressively
     const poolRes = await runSharedTaskPool(sharedPageTasks);
     if (includeVod && !vodComplete) finalizeAudits('movie', vodCategories, vodAuditMap, poolRes);
     if (includeSeries && !seriesComplete) finalizeAudits('series', seriesCategories, seriesAuditMap, poolRes);
@@ -4041,7 +4656,7 @@ export async function fetchStalkerVodAndSeriesCatalog(
     pendingUncatMovies.clear();
     pendingUncatHybrid.clear();
     if (options.onVodBatch && (remMovies.length > 0 || remHybrid.length > 0)) {
-      await options.onVodBatch(remMovies, remHybrid, vodMaxExpected || undefined);
+      await scheduleBatchEmit(() => options.onVodBatch!(remMovies, remHybrid, vodMaxExpected || undefined));
     }
   }
 
@@ -4055,11 +4670,11 @@ export async function fetchStalkerVodAndSeriesCatalog(
     }
     pendingUncatSeries.clear();
     if (options.onSeriesBatch && remSeries.length > 0) {
-      await options.onSeriesBatch(remSeries, seriesMaxExpected || undefined);
+      await scheduleBatchEmit(() => options.onSeriesBatch!(remSeries, seriesMaxExpected || undefined));
     }
   }
 
-  await consumerChain;
+  await batchEmitChain;
 
   const vodAudits = Array.from(vodAuditMap.values());
   const vodFailedCategories = vodAudits.filter((a) => a.status === 'failed' || a.status === 'partial');
@@ -4107,6 +4722,22 @@ export async function fetchStalkerVodAndSeriesCatalog(
     populatedCategoriesCount: seriesPopulatedCount || seriesPopulatedCatIds.size
   };
 
+  if (includeVod && vodIsComplete && !hasResumeProgress && (movies.length > 0 || hybridSeries.length > 0)) {
+    vodListCache.set(vodCacheKey, {
+      movies,
+      hybridSeries,
+      completeness: vodCompleteness,
+      expiresAt: Date.now() + 60 * 60 * 1000
+    });
+  }
+  if (includeSeries && seriesIsComplete && !hasResumeProgress && series.length > 0) {
+    seriesListCache.set(seriesCacheKey, {
+      series,
+      completeness: seriesCompleteness,
+      expiresAt: Date.now() + 60 * 60 * 1000
+    });
+  }
+
   return {
     movies,
     hybridSeries,
@@ -4150,9 +4781,9 @@ export async function fetchAllStalkerVod(
     {
       includeVod: true,
       includeSeries: false,
-      globalConcurrencyLimit: concurrencyLimit ?? 12,
-      categoryConcurrencyLimit: 4,
-      perCategoryPageConcurrencyLimit: 2,
+      globalConcurrencyLimit: concurrencyLimit ?? 16,
+      categoryConcurrencyLimit: 6,
+      perCategoryPageConcurrencyLimit: 4,
       onVodBatch: onBatch,
       signal
     }
@@ -4204,9 +4835,9 @@ export async function fetchAllStalkerSeriesDetailed(
       includeVod: false,
       includeSeries: true,
       vodCategoryIds,
-      globalConcurrencyLimit: concurrencyLimit ?? 12,
-      categoryConcurrencyLimit: 4,
-      perCategoryPageConcurrencyLimit: 2,
+      globalConcurrencyLimit: concurrencyLimit ?? 16,
+      categoryConcurrencyLimit: 6,
+      perCategoryPageConcurrencyLimit: 4,
       onSeriesBatch: onBatch,
       signal
     }

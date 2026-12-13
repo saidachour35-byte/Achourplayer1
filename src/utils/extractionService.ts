@@ -1687,12 +1687,41 @@ export class ExtractionService {
       let movieBuffer: any[] = [];
       let seriesBuffer: any[] = [];
       const FIRST_FLUSH_THRESHOLD = 150;
-      const BULK_FLUSH_THRESHOLD = 1000;
+      const BULK_FLUSH_THRESHOLD = 2000;
 
       // Single Consumer DB write queue: strictly sequential IndexedDB commits for Movies, Series, and checkpoints
       let dbWriteChain: Promise<void> = Promise.resolve();
       let dbPendingWrites = 0;
       let lastCheckpointPersistAt = 0;
+
+      const completedPageSets = {
+        vod: new Map<string, Set<number>>(),
+        series: new Map<string, Set<number>>()
+      };
+      const dirtyCompletedCategories = {
+        vod: new Set<string>(),
+        series: new Set<string>()
+      };
+      for (const secKey of ['vod', 'series'] as const) {
+        const cats = persistedResume[secKey].categories || {};
+        for (const [cid, rec] of Object.entries<any>(cats)) {
+          completedPageSets[secKey].set(cid, new Set<number>(Array.isArray(rec?.completedPages) ? rec.completedPages : []));
+        }
+      }
+      const syncResumePageArrays = () => {
+        for (const secKey of ['vod', 'series'] as const) {
+          const dirty = dirtyCompletedCategories[secKey];
+          if (dirty.size === 0) continue;
+          const cats = persistedResume[secKey].categories;
+          for (const cid of dirty) {
+            const set = completedPageSets[secKey].get(cid);
+            if (set && cats[cid]) {
+              cats[cid].completedPages = Array.from(set).sort((a, b) => a - b);
+            }
+          }
+          dirty.clear();
+        }
+      };
 
       const enqueueDbFlush = (forceFlush = false): Promise<void> => {
         const movieThresh = movieEmittedInitial ? BULK_FLUSH_THRESHOLD : FIRST_FLUSH_THRESHOLD;
@@ -1732,7 +1761,7 @@ export class ExtractionService {
           }
         });
 
-        if (forceFlush || dbPendingWrites >= 3) {
+        if (forceFlush || dbPendingWrites >= 8) {
           return dbWriteChain;
         }
         return Promise.resolve();
@@ -1776,125 +1805,154 @@ export class ExtractionService {
         });
       }
 
-      const catalogResult = await fetchStalkerVodAndSeriesCatalog(
-        portalUrl,
-        macAddress,
-        auth.token,
-        vodCatsRaw,
-        seriesCatsRaw,
-        {
-          includeVod: !skipVodAlreadyReady,
-          includeSeries: !skipSeriesAlreadyReady,
-          vodCategoryIds: movieCatsKnown,
-          resumeState: runtimeResumeState,
-          globalConcurrencyLimit: 12,
-          categoryConcurrencyLimit: 4,
-          perCategoryPageConcurrencyLimit: 2,
-          signal,
-          onVodBatch: async (moviesBatch, _hybridBatch, totalExpected) => {
-            if (totalExpected && totalExpected > movieExpectedTotal) {
-              movieExpectedTotal = totalExpected;
-            }
-            if (moviesBatch.length === 0) return;
-            for (const m of moviesBatch) {
-              seenMovieIds.add(m.stream_id);
-              if (m.category_id && !movieCatsKnown.has(m.category_id)) {
-                movieCatsKnown.add(m.category_id);
-                missingMovieCats.push({
-                  category_id: m.category_id,
-                  category_name: m.category_name || (m.category_id === 'uncategorized' ? 'Movies' : m.category_id),
-                  type: 'movie',
-                  orderIndex: vodCatsRaw.length + missingMovieCats.length
-                });
-              }
-            }
-            movieBuffer.push(...moviesBatch);
-            counts.movie = seenMovieIds.size;
-            await enqueueDbFlush(false);
-            emitCatalogProgress();
-          },
-          onSeriesBatch: async (seriesBatch, totalExpected) => {
-            if (totalExpected && totalExpected > seriesExpectedTotal) {
-              seriesExpectedTotal = totalExpected;
-            }
-            if (seriesBatch.length === 0) return;
-            for (const s of seriesBatch) {
-              seenSeriesIds.add(s.stream_id);
-              if (s.category_id && !seriesCatsKnown.has(s.category_id)) {
-                seriesCatsKnown.add(s.category_id);
-                missingSeriesCats.push({
-                  category_id: s.category_id,
-                  category_name: s.category_name || (s.category_id === 'uncategorized' ? 'Series' : s.category_id),
-                  type: 'series',
-                  orderIndex: seriesCatsRaw.length + missingSeriesCats.length
-                });
-              }
-            }
-            seriesBuffer.push(...seriesBatch);
-            counts.series = seenSeriesIds.size;
-            await enqueueDbFlush(false);
-            emitCatalogProgress();
-          },
-          onCheckpoint: (ev: StalkerPageCheckpointEvent) => {
-            const secKey = ev.mediaType === 'movie' ? 'vod' : 'series';
-            const sec = persistedResume[secKey];
-            if (ev.wildcardCompleted) {
-              sec.wildcardCompleted = true;
-            }
-            if (ev.useGenreParam && ev.categoryId === '*') {
-              sec.useGenreParam = true;
-            }
-            if (ev.categoryId && ev.categoryId !== '*') {
-              const prevCat = sec.categories[ev.categoryId] || { completedPages: [] };
-              const pageSet = new Set<number>(prevCat.completedPages || []);
-              if (typeof ev.page === 'number') pageSet.add(ev.page);
-              sec.categories[ev.categoryId] = {
-                ...prevCat,
-                totalReported: ev.totalReported ?? prevCat.totalReported,
-                perPage: ev.perPage ?? prevCat.perPage,
-                startPage: ev.startPage ?? prevCat.startPage,
-                expectedPages: ev.expectedPages ?? prevCat.expectedPages,
-                useGenreParam: ev.useGenreParam ?? prevCat.useGenreParam,
-                emptyConfirmed: ev.emptyConfirmed ?? prevCat.emptyConfirmed,
-                completed: ev.categoryCompleted ?? prevCat.completed,
-                completedPages: Array.from(pageSet).sort((a, b) => a - b)
-              };
-            }
-            onCheckpoint?.({
-              percent: latestStalkerProgress.percent,
-              counts: { ...counts },
-              completedTypes: [...completedTypes],
-              liveReady: true,
-              movieReady: skipVodAlreadyReady,
-              seriesReady: skipSeriesAlreadyReady,
-              categoriesReady: true,
-              bucketSeq: bucketSeqRef.current,
-              stalkerResume: persistedResume
-            });
+      // Bind persistedResume reference early so abort recovery always captures latest sets
+      onCheckpoint?.({
+        percent: latestStalkerProgress.percent,
+        counts: { ...counts },
+        completedTypes: [...completedTypes],
+        liveReady: true,
+        movieReady: skipVodAlreadyReady,
+        seriesReady: skipSeriesAlreadyReady,
+        categoriesReady: true,
+        bucketSeq: bucketSeqRef.current,
+        stalkerResume: persistedResume
+      });
 
-            const now = Date.now();
-            if (now - lastCheckpointPersistAt >= 1500 && !signal?.aborted) {
-              lastCheckpointPersistAt = now;
-              dbWriteChain = dbWriteChain.then(async () => {
-                if (signal?.aborted) return;
-                await setPlaylistExtractionStatus(playlistId, {
-                  stage: 'saving',
-                  percent: latestStalkerProgress.percent,
-                  message: latestStalkerProgress.message,
-                  counts: { ...counts },
-                  completedTypes: [...completedTypes],
-                  liveReady: true,
-                  movieReady: skipVodAlreadyReady,
-                  seriesReady: skipSeriesAlreadyReady,
-                  categoriesReady: true,
-                  bucketSeq: bucketSeqRef.current,
-                  stalkerResume: persistedResume
-                } as any);
-              });
+      const catalogResult = await (async () => {
+        try {
+          return await fetchStalkerVodAndSeriesCatalog(
+            portalUrl,
+            macAddress,
+            auth.token,
+            vodCatsRaw,
+            seriesCatsRaw,
+            {
+              includeVod: !skipVodAlreadyReady,
+              includeSeries: !skipSeriesAlreadyReady,
+              vodCategoryIds: movieCatsKnown,
+              resumeState: runtimeResumeState,
+              globalConcurrencyLimit: 16,
+              categoryConcurrencyLimit: 6,
+              perCategoryPageConcurrencyLimit: 4,
+              signal,
+              onVodBatch: async (moviesBatch, _hybridBatch, totalExpected) => {
+                if (totalExpected && totalExpected > movieExpectedTotal) {
+                  movieExpectedTotal = totalExpected;
+                }
+                if (moviesBatch.length === 0) return;
+                for (const m of moviesBatch) {
+                  seenMovieIds.add(m.stream_id);
+                  if (m.category_id && !movieCatsKnown.has(m.category_id)) {
+                    movieCatsKnown.add(m.category_id);
+                    missingMovieCats.push({
+                      category_id: m.category_id,
+                      category_name: m.category_name || (m.category_id === 'uncategorized' ? 'Movies' : m.category_id),
+                      type: 'movie',
+                      orderIndex: vodCatsRaw.length + missingMovieCats.length
+                    });
+                  }
+                }
+                movieBuffer.push(...moviesBatch);
+                counts.movie = seenMovieIds.size;
+                await enqueueDbFlush(false);
+                emitCatalogProgress();
+              },
+              onSeriesBatch: async (seriesBatch, totalExpected) => {
+                if (totalExpected && totalExpected > seriesExpectedTotal) {
+                  seriesExpectedTotal = totalExpected;
+                }
+                if (seriesBatch.length === 0) return;
+                for (const s of seriesBatch) {
+                  seenSeriesIds.add(s.stream_id);
+                  if (s.category_id && !seriesCatsKnown.has(s.category_id)) {
+                    seriesCatsKnown.add(s.category_id);
+                    missingSeriesCats.push({
+                      category_id: s.category_id,
+                      category_name: s.category_name || (s.category_id === 'uncategorized' ? 'Series' : s.category_id),
+                      type: 'series',
+                      orderIndex: seriesCatsRaw.length + missingSeriesCats.length
+                    });
+                  }
+                }
+                seriesBuffer.push(...seriesBatch);
+                counts.series = seenSeriesIds.size;
+                await enqueueDbFlush(false);
+                emitCatalogProgress();
+              },
+              onCheckpoint: (ev: StalkerPageCheckpointEvent) => {
+                const secKey = ev.mediaType === 'movie' ? 'vod' : 'series';
+                const sec = persistedResume[secKey];
+                if (ev.wildcardCompleted) {
+                  sec.wildcardCompleted = true;
+                }
+                if (ev.useGenreParam && ev.categoryId === '*') {
+                  sec.useGenreParam = true;
+                }
+                if (ev.categoryId && ev.categoryId !== '*') {
+                  let prevCat = sec.categories[ev.categoryId];
+                  if (!prevCat) {
+                    prevCat = { completedPages: [] };
+                    sec.categories[ev.categoryId] = prevCat;
+                  }
+                  if (typeof ev.page === 'number') {
+                    let pageSet = completedPageSets[secKey].get(ev.categoryId);
+                    if (!pageSet) {
+                      pageSet = new Set<number>(prevCat.completedPages || []);
+                      completedPageSets[secKey].set(ev.categoryId, pageSet);
+                    }
+                    if (!pageSet.has(ev.page)) {
+                      pageSet.add(ev.page);
+                      dirtyCompletedCategories[secKey].add(ev.categoryId);
+                    }
+                  }
+                  if (ev.totalReported !== undefined) prevCat.totalReported = ev.totalReported;
+                  if (ev.perPage !== undefined) prevCat.perPage = ev.perPage;
+                  if (ev.startPage !== undefined) prevCat.startPage = ev.startPage;
+                  if (ev.expectedPages !== undefined) prevCat.expectedPages = ev.expectedPages;
+                  if (ev.useGenreParam !== undefined) prevCat.useGenreParam = ev.useGenreParam;
+                  if (ev.emptyConfirmed !== undefined) prevCat.emptyConfirmed = ev.emptyConfirmed;
+                  if (ev.categoryCompleted !== undefined) prevCat.completed = ev.categoryCompleted;
+                }
+
+                const now = Date.now();
+                if ((now - lastCheckpointPersistAt >= 4000 || ev.wildcardCompleted) && !signal?.aborted) {
+                  lastCheckpointPersistAt = now;
+                  syncResumePageArrays();
+                  onCheckpoint?.({
+                    percent: latestStalkerProgress.percent,
+                    counts: { ...counts },
+                    completedTypes: [...completedTypes],
+                    liveReady: true,
+                    movieReady: skipVodAlreadyReady,
+                    seriesReady: skipSeriesAlreadyReady,
+                    categoriesReady: true,
+                    bucketSeq: bucketSeqRef.current,
+                    stalkerResume: persistedResume
+                  });
+                  dbWriteChain = dbWriteChain.then(async () => {
+                    if (signal?.aborted) return;
+                    await setPlaylistExtractionStatus(playlistId, {
+                      stage: 'saving',
+                      percent: latestStalkerProgress.percent,
+                      message: latestStalkerProgress.message,
+                      counts: { ...counts },
+                      completedTypes: [...completedTypes],
+                      liveReady: true,
+                      movieReady: skipVodAlreadyReady,
+                      seriesReady: skipSeriesAlreadyReady,
+                      categoriesReady: true,
+                      bucketSeq: bucketSeqRef.current,
+                      stalkerResume: persistedResume
+                    } as any);
+                  });
+                }
+              }
             }
-          }
+          );
+        } finally {
+          syncResumePageArrays();
         }
-      );
+      })();
 
       // Enqueue any remaining hybrid series that weren't covered by dedicated type=series
       const remainingHybrid = catalogResult.hybridSeries.filter((s) => !seenSeriesIds.has(s.stream_id));
@@ -1918,6 +1976,7 @@ export class ExtractionService {
       // Single Consumer final flush & wait for ALL pending IDB writes to complete
       await enqueueDbFlush(true);
       await dbWriteChain;
+      syncResumePageArrays();
 
       if (missingMovieCats.length > 0) {
         await saveCategories(missingMovieCats, 'movie', playlistId, { signal });
