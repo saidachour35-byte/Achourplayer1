@@ -27,6 +27,10 @@ import {
   fetchStalkerVodAndSeriesCatalog,
   StalkerCatalogResumeState,
   StalkerPageCheckpointEvent,
+  StalkerExtractionPerfReport,
+  getStalkerExtractionPerfReportData,
+  saveStalkerExtractionPerfReport,
+  scrubSensitiveText,
   onStalkerBackgroundPauseChange,
   clearStalkerListCache
 } from './stalker';
@@ -446,7 +450,12 @@ export class ExtractionService {
         stage: 'error',
         percent: 0,
         message: `فشل الاستخراج: ${error?.message || 'خطأ غير معروف'}`,
-        counts: currentCounts
+        counts: currentCounts,
+        completedTypes: resumeState.completedTypes,
+        liveReady: resumeState.liveReady,
+        movieReady: resumeState.movieReady,
+        seriesReady: resumeState.seriesReady,
+        categoriesReady: resumeState.categoriesReady
       });
       return false;
     } finally {
@@ -1400,10 +1409,163 @@ export class ExtractionService {
       });
     });
 
+    const extractStartPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    let authMs = 0;
+    let categoriesMs = 0;
+    let liveMs = 0;
+    let vodSeriesStartDelayMs = 0;
+    let dbPersistenceWaitMs = 0;
+    let vodTotalElapsedMs: number | null = null;
+    let seriesTotalElapsedMs: number | null = null;
+    let finalPerfStatus: StalkerExtractionPerfReport['finalStatus'] = 'in_progress';
+    let perfSavedByExtract = false;
+
+    const persistMergedPerfTelemetry = (
+      catalogPerf?: StalkerExtractionPerfReport | null,
+      statusOverride?: StalkerExtractionPerfReport['finalStatus'],
+      errMsg?: string
+    ) => {
+      const basePerf = catalogPerf || getStalkerExtractionPerfReportData();
+      const totalMs = Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - extractStartPerf));
+      const computedVodSeriesStartDelay = vodSeriesStartDelayMs > 0
+        ? vodSeriesStartDelayMs
+        : Math.max(0, Math.round(authMs + categoriesMs + liveMs));
+      if (!basePerf) {
+        if (!errMsg) return;
+        saveStalkerExtractionPerfReport({
+          reportVersion: 2,
+          source: 'real_extraction',
+          generatedAt: new Date().toISOString(),
+          platform: isNativeApp() ? 'native' : 'web',
+          finalStatus: statusOverride || finalPerfStatus,
+          timings: {
+            totalExtractMs: totalMs,
+            authMs: Math.round(authMs),
+            categoriesMs: Math.round(categoriesMs),
+            liveMs: Math.round(liveMs),
+            vodSeriesStartDelayMs: computedVodSeriesStartDelay,
+            vodSeriesActiveMs: 0,
+            vodTotalMs: vodTotalElapsedMs,
+            seriesTotalMs: seriesTotalElapsedMs,
+            dbPersistenceWaitMs: Math.round(dbPersistenceWaitMs)
+          },
+          pages: {
+            requested: 0,
+            received: 0,
+            extractedWithItems: 0,
+            emptyReturnedPages: 0,
+            failedOrUnrecognizedPages: 0,
+            vodRequested: 0,
+            vodReceived: 0,
+            vodExtractedWithItems: 0,
+            seriesRequested: 0,
+            seriesReceived: 0,
+            seriesExtractedWithItems: 0,
+            wildcardRequested: 0,
+            categoryRequested: 0,
+            missingOrFailedCategories: []
+          },
+          counts: {
+            moviesExtracted: counts.movie,
+            hybridSeriesExtracted: 0,
+            seriesExtracted: counts.series,
+            moviesReportedByPortal: 0,
+            seriesReportedByPortal: 0
+          },
+          requests: {
+            totalHttpRequests: 0,
+            succeededRequests: 0,
+            failedRequests: 0,
+            vodRequests: 0,
+            seriesRequests: 0,
+            wildcardRequests: 0,
+            categoryRequests: 0,
+            pZeroFallbackRequests: 0,
+            genreFallbackRequests: 0,
+            authRetryRequests: 0,
+            capHttpFallbackCount: 0,
+            httpStatusCounts: {},
+            transportCounts: {}
+          },
+          latencyMs: { min: 0, avg: 0, p50: 0, p95: 0, max: 0, sumAllRequestsMs: 0 },
+          concurrency: {
+            configuredGlobal: 16,
+            categoryLimit: 6,
+            perCategoryPageLimit: 4,
+            observedPeakHttpConcurrency: 0,
+            effectiveSpeedupRatio: 1,
+            executionPattern: 'parallel_shared_pool',
+            minAdaptiveGlobal: 16,
+            finalAdaptiveGlobal: 16,
+            rateLimit429Count: 0
+          },
+          duplicationAndWaste: {
+            duplicateQueryCount: 0,
+            topDuplicateQueries: [],
+            rawVodItemsReceived: 0,
+            uniqueVodItemsKept: counts.movie,
+            duplicateVodItemsSkipped: 0,
+            rawSeriesItemsReceived: 0,
+            uniqueSeriesItemsKept: counts.series,
+            duplicateSeriesItemsSkipped: 0,
+            phase1WildcardRejectedVod: false,
+            phase1VodRejectReason: null,
+            phase1VodWastedRequests: 0,
+            phase1VodWastedMs: 0,
+            phase1WildcardRejectedSeries: false,
+            phase1SeriesRejectReason: null,
+            phase1SeriesWastedRequests: 0,
+            phase1SeriesWastedMs: 0
+          },
+          completeness: {
+            vodCategoriesTotal: 0,
+            vodComplete: false,
+            vodFailedCategories: 0,
+            vodEmptyConfirmedCategories: 0,
+            seriesCategoriesTotal: 0,
+            seriesComplete: false,
+            seriesFailedCategories: 0,
+            seriesEmptyConfirmedCategories: 0
+          },
+          phases: [],
+          errors: [{ error: scrubSensitiveText(errMsg, { mac: macAddress, portalUrl }), count: 1 }],
+          failedRequests: [],
+          requestDurations: [],
+          bottlenecks: [`Extraction stopped before VOD/Series phase: ${scrubSensitiveText(errMsg, { mac: macAddress, portalUrl })}`],
+          slowestRequests: []
+        });
+        perfSavedByExtract = true;
+        return;
+      }
+
+      const mergedReport: StalkerExtractionPerfReport = {
+        ...basePerf,
+        finalStatus: statusOverride || (finalPerfStatus === 'in_progress' ? basePerf.finalStatus : finalPerfStatus),
+        timings: {
+          ...basePerf.timings,
+          totalExtractMs: totalMs,
+          authMs: Math.round(authMs),
+          categoriesMs: Math.round(categoriesMs),
+          liveMs: Math.round(liveMs),
+          vodSeriesStartDelayMs: computedVodSeriesStartDelay,
+          vodTotalMs: vodTotalElapsedMs ?? (basePerf.timings.vodTotalMs !== null ? computedVodSeriesStartDelay + basePerf.timings.vodTotalMs : null),
+          seriesTotalMs: seriesTotalElapsedMs ?? (basePerf.timings.seriesTotalMs !== null ? computedVodSeriesStartDelay + basePerf.timings.seriesTotalMs : null),
+          dbPersistenceWaitMs: Math.round(dbPersistenceWaitMs)
+        },
+        errors: errMsg
+          ? [{ error: scrubSensitiveText(errMsg, { mac: macAddress, portalUrl }), count: 1 }, ...basePerf.errors]
+          : basePerf.errors
+      };
+      saveStalkerExtractionPerfReport(mergedReport);
+      perfSavedByExtract = true;
+    };
+
     try {
       emitStalkerProgress(latestStalkerProgress);
 
+      const authT0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
       const auth = await authenticateStalkerPortal(portalUrl, macAddress, false, signal);
+      authMs = Math.max(0, (typeof performance !== 'undefined' ? performance.now() : Date.now()) - authT0);
       if (!auth.ok || !auth.token) {
         throw new Error(auth.error || 'فشلت مصادقة بوابة Stalker');
       }
@@ -1442,6 +1604,7 @@ export class ExtractionService {
       let vodCatsRaw: any[] = [];
       let seriesCatsRaw: any[] = [];
       let reusedSavedCategories = false;
+      const catsT0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
       if (isResuming && existingStatus?.categoriesReady) {
         const [savedLiveCats, savedVodCats, savedSeriesCats] = await Promise.all([
@@ -1501,6 +1664,7 @@ export class ExtractionService {
           );
         }
       }
+      categoriesMs = Math.max(0, (typeof performance !== 'undefined' ? performance.now() : Date.now()) - catsT0);
 
       this.emitTypeReady(playlistId, 'categories', liveCatsRaw.length + vodCatsRaw.length + seriesCatsRaw.length);
 
@@ -1508,6 +1672,7 @@ export class ExtractionService {
       let lastProgressAt = 0;
 
       // 1. Live TV channels (preserved untouched; skipped only when resuming after Live already finished)
+      const liveT0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
       const existingLiveSaved = isResuming && existingStatus?.liveReady
         ? await getChannelsByPlaylistAndType(playlistId, 'live')
         : [];
@@ -1604,10 +1769,14 @@ export class ExtractionService {
         });
         this.emitTypeReady(playlistId, 'live', counts.live);
       }
+      liveMs = Math.max(0, (typeof performance !== 'undefined' ? performance.now() : Date.now()) - liveT0);
+      vodSeriesStartDelayMs = Math.max(0, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - extractStartPerf));
 
       // 2 & 3. Unified Shared Queue + Worker Pool + Single Consumer DB Persistence for Movies & Series
       const skipVodAlreadyReady = isResuming && Boolean(existingStatus?.movieReady);
       const skipSeriesAlreadyReady = isResuming && Boolean(existingStatus?.seriesReady);
+      if (skipVodAlreadyReady) vodTotalElapsedMs = Math.round(vodSeriesStartDelayMs);
+      if (skipSeriesAlreadyReady) seriesTotalElapsedMs = Math.round(vodSeriesStartDelayMs);
 
       const [savedMoviesList, savedSeriesList] = reusedSavedCategories
         ? await Promise.all([
@@ -1746,6 +1915,7 @@ export class ExtractionService {
         const sStart = seriesOrderOffset;
         seriesOrderOffset += sSlice.length;
 
+        const dbWriteStartPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
         dbPendingWrites++;
         dbWriteChain = dbWriteChain.then(async () => {
           try {
@@ -1758,6 +1928,7 @@ export class ExtractionService {
             }
           } finally {
             dbPendingWrites = Math.max(0, dbPendingWrites - 1);
+            dbPersistenceWaitMs += Math.max(0, (typeof performance !== 'undefined' ? performance.now() : Date.now()) - dbWriteStartPerf);
           }
         });
 
@@ -1767,15 +1938,20 @@ export class ExtractionService {
         return Promise.resolve();
       };
 
-      const emitCatalogProgress = (vodDoneNow = false, seriesDoneNow = false) => {
+      let vodCompletedVerified = skipVodAlreadyReady;
+      let seriesCompletedVerified = skipSeriesAlreadyReady;
+
+      const emitCatalogProgress = (vodDoneNow = vodCompletedVerified, seriesDoneNow = seriesCompletedVerified) => {
+        const mReady = vodDoneNow || vodCompletedVerified;
+        const sReady = seriesDoneNow || seriesCompletedVerified;
         const now = Date.now();
-        if (now - lastProgressAt < 250 && !vodDoneNow && !seriesDoneNow) return;
+        if (now - lastProgressAt < 250 && !mReady && !sReady) return;
         lastProgressAt = now;
 
         const mDenom = movieExpectedTotal > counts.movie ? movieExpectedTotal : Math.max(counts.movie * 2, 15000);
         const sDenom = seriesExpectedTotal > counts.series ? seriesExpectedTotal : Math.max(counts.series * 2, 6000);
-        const mFrac = vodDoneNow || skipVodAlreadyReady ? 1 : (counts.movie > 0 ? Math.min(1, counts.movie / mDenom) : 0);
-        const sFrac = seriesDoneNow || skipSeriesAlreadyReady ? 1 : (counts.series > 0 ? Math.min(1, counts.series / sDenom) : 0);
+        const mFrac = mReady ? 1 : (counts.movie > 0 ? Math.min(1, counts.movie / mDenom) : 0);
+        const sFrac = sReady ? 1 : (counts.series > 0 ? Math.min(1, counts.series / sDenom) : 0);
         const pct = Math.min(97, 52 + Math.round(((mFrac + sFrac) / 2) * 45));
 
         emitStalkerProgress({
@@ -1784,8 +1960,8 @@ export class ExtractionService {
           message: `جاري استخراج المكتبة... أفلام: ${counts.movie} | مسلسلات: ${counts.series}`,
           counts: { ...counts },
           liveReady: true,
-          movieReady: vodDoneNow || skipVodAlreadyReady,
-          seriesReady: seriesDoneNow || skipSeriesAlreadyReady,
+          movieReady: mReady,
+          seriesReady: sReady,
           categoriesReady: true,
           completedTypes: [...completedTypes]
         });
@@ -1879,6 +2055,86 @@ export class ExtractionService {
                 await enqueueDbFlush(false);
                 emitCatalogProgress();
               },
+              onSectionComplete: async (section, completeness) => {
+                if (!completeness.isComplete) return;
+                if (section === 'movie' && !vodCompletedVerified) {
+                  await enqueueDbFlush(true);
+                  await dbWriteChain;
+                  if (missingMovieCats.length > 0) {
+                    const catsToSave = missingMovieCats.splice(0, missingMovieCats.length);
+                    await saveCategories(catsToSave, 'movie', playlistId, { signal });
+                  }
+                  counts.movie = seenMovieIds.size;
+                  vodCompletedVerified = true;
+                  vodTotalElapsedMs = Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - extractStartPerf));
+                  persistedResume.vod.completed = true;
+                  if (!completedTypes.includes('movie')) completedTypes.push('movie');
+                  onCheckpoint?.({
+                    percent: latestStalkerProgress.percent,
+                    counts: { ...counts },
+                    completedTypes: [...completedTypes],
+                    liveReady: true,
+                    movieReady: true,
+                    seriesReady: seriesCompletedVerified,
+                    categoriesReady: true,
+                    bucketSeq: bucketSeqRef.current,
+                    stalkerResume: persistedResume
+                  });
+                  await setPlaylistExtractionStatus(playlistId, {
+                    stage: 'saving',
+                    percent: Math.max(latestStalkerProgress.percent, seriesCompletedVerified ? 97 : 75),
+                    message: `اكتمل استخراج الأفلام (${counts.movie})`,
+                    counts: { ...counts },
+                    completedTypes: [...completedTypes],
+                    liveReady: true,
+                    movieReady: true,
+                    seriesReady: seriesCompletedVerified,
+                    categoriesReady: true,
+                    bucketSeq: bucketSeqRef.current,
+                    stalkerResume: persistedResume
+                  } as any);
+                  this.emitTypeReady(playlistId, 'movie', counts.movie);
+                  emitCatalogProgress(true, seriesCompletedVerified);
+                } else if (section === 'series' && !seriesCompletedVerified) {
+                  await enqueueDbFlush(true);
+                  await dbWriteChain;
+                  if (missingSeriesCats.length > 0) {
+                    const catsToSave = missingSeriesCats.splice(0, missingSeriesCats.length);
+                    await saveCategories(catsToSave, 'series', playlistId, { signal });
+                  }
+                  counts.series = seenSeriesIds.size;
+                  seriesCompletedVerified = true;
+                  seriesTotalElapsedMs = Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - extractStartPerf));
+                  persistedResume.series.completed = true;
+                  if (!completedTypes.includes('series')) completedTypes.push('series');
+                  onCheckpoint?.({
+                    percent: latestStalkerProgress.percent,
+                    counts: { ...counts },
+                    completedTypes: [...completedTypes],
+                    liveReady: true,
+                    movieReady: vodCompletedVerified,
+                    seriesReady: true,
+                    categoriesReady: true,
+                    bucketSeq: bucketSeqRef.current,
+                    stalkerResume: persistedResume
+                  });
+                  await setPlaylistExtractionStatus(playlistId, {
+                    stage: 'saving',
+                    percent: Math.max(latestStalkerProgress.percent, vodCompletedVerified ? 97 : 75),
+                    message: `اكتمل استخراج المسلسلات (${counts.series})`,
+                    counts: { ...counts },
+                    completedTypes: [...completedTypes],
+                    liveReady: true,
+                    movieReady: vodCompletedVerified,
+                    seriesReady: true,
+                    categoriesReady: true,
+                    bucketSeq: bucketSeqRef.current,
+                    stalkerResume: persistedResume
+                  } as any);
+                  this.emitTypeReady(playlistId, 'series', counts.series);
+                  emitCatalogProgress(vodCompletedVerified, true);
+                }
+              },
               onCheckpoint: (ev: StalkerPageCheckpointEvent) => {
                 const secKey = ev.mediaType === 'movie' ? 'vod' : 'series';
                 const sec = persistedResume[secKey];
@@ -1923,8 +2179,8 @@ export class ExtractionService {
                     counts: { ...counts },
                     completedTypes: [...completedTypes],
                     liveReady: true,
-                    movieReady: skipVodAlreadyReady,
-                    seriesReady: skipSeriesAlreadyReady,
+                    movieReady: vodCompletedVerified,
+                    seriesReady: seriesCompletedVerified,
                     categoriesReady: true,
                     bucketSeq: bucketSeqRef.current,
                     stalkerResume: persistedResume
@@ -1938,8 +2194,8 @@ export class ExtractionService {
                       counts: { ...counts },
                       completedTypes: [...completedTypes],
                       liveReady: true,
-                      movieReady: skipVodAlreadyReady,
-                      seriesReady: skipSeriesAlreadyReady,
+                      movieReady: vodCompletedVerified,
+                      seriesReady: seriesCompletedVerified,
                       categoriesReady: true,
                       bucketSeq: bucketSeqRef.current,
                       stalkerResume: persistedResume
@@ -1988,10 +2244,19 @@ export class ExtractionService {
       counts.movie = seenMovieIds.size;
       counts.series = seenSeriesIds.size;
 
-      const vodDone = skipVodAlreadyReady || catalogResult.vodCompleteness.isComplete;
-      const seriesDone = skipSeriesAlreadyReady || catalogResult.seriesCompleteness.isComplete;
+      const vodDone = vodCompletedVerified || skipVodAlreadyReady || catalogResult.vodCompleteness.isComplete;
+      const seriesDone = seriesCompletedVerified || skipSeriesAlreadyReady || catalogResult.seriesCompleteness.isComplete;
+      vodCompletedVerified = vodDone;
+      seriesCompletedVerified = seriesDone;
       persistedResume.vod.completed = vodDone;
       persistedResume.series.completed = seriesDone;
+
+      if (vodDone && vodTotalElapsedMs === null) {
+        vodTotalElapsedMs = Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - extractStartPerf));
+      }
+      if (seriesDone && seriesTotalElapsedMs === null) {
+        seriesTotalElapsedMs = Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - extractStartPerf));
+      }
 
       if (vodDone && !completedTypes.includes('movie')) completedTypes.push('movie');
       if (seriesDone && !completedTypes.includes('series')) completedTypes.push('series');
@@ -2010,8 +2275,8 @@ export class ExtractionService {
         const failedVodCount = catalogResult.vodCompleteness.failedCategories.length;
         const failedSeriesCount = catalogResult.seriesCompleteness.failedCategories.length;
         const partialMessage = `لم يكتمل استخراج جميع المجموعات (أفلام فاشلة: ${failedVodCount}، مسلسلات فاشلة: ${failedSeriesCount})`;
-        await setPlaylistExtractionStatus(playlistId, {
-          stage: 'paused',
+        const partialStatus = {
+          stage: 'paused' as const,
           percent: Math.min(96, Math.max(latestStalkerProgress.percent, 80)),
           message: partialMessage,
           counts: { ...counts },
@@ -2022,9 +2287,16 @@ export class ExtractionService {
           categoriesReady: true,
           bucketSeq: bucketSeqRef.current,
           stalkerResume: persistedResume
-        } as any);
-        throw new Error(partialMessage);
+        };
+        finalPerfStatus = 'paused';
+        persistMergedPerfTelemetry(catalogResult.perfReport, 'paused', partialMessage);
+        await setPlaylistExtractionStatus(playlistId, partialStatus as any);
+        onProgress(partialStatus);
+        return false;
       }
+
+      finalPerfStatus = 'completed';
+      persistMergedPerfTelemetry(catalogResult.perfReport, 'completed');
 
       const finalStatus = {
         stage: 'completed' as const,
@@ -2042,7 +2314,16 @@ export class ExtractionService {
       await setPlaylistExtractionStatus(playlistId, finalStatus as any);
       onProgress(finalStatus);
       return true;
+    } catch (err: any) {
+      finalPerfStatus = err?.name === 'AbortError' || signal?.aborted ? 'aborted' : 'error';
+      if (!perfSavedByExtract) {
+        persistMergedPerfTelemetry(null, finalPerfStatus, finalPerfStatus === 'error' ? (err?.message || String(err)) : undefined);
+      }
+      throw err;
     } finally {
+      if (!perfSavedByExtract && getStalkerExtractionPerfReportData()) {
+        persistMergedPerfTelemetry(getStalkerExtractionPerfReportData(), finalPerfStatus === 'in_progress' ? 'paused' : finalPerfStatus);
+      }
       unsubscribePause();
     }
   }

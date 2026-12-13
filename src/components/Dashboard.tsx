@@ -130,6 +130,50 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
   const [pausedExtraction, setPausedExtraction] = useState<ExtractionProgress | null>(null);
   const [showExtractionModal, setShowExtractionModal] = useState(false);
   const dismissedExtractionRef = useRef<Set<string>>(new Set());
+  const completedCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activePlaylistRef = useRef<Playlist | null>(null);
+  activePlaylistRef.current = activePlaylistData;
+
+  const clearCompletedCloseTimer = () => {
+    if (completedCloseTimerRef.current) {
+      clearTimeout(completedCloseTimerRef.current);
+      completedCloseTimerRef.current = null;
+    }
+  };
+
+  const handleExtractionCompleted = (progress: ExtractionProgress) => {
+    clearCompletedCloseTimer();
+    setPausedExtraction(null);
+    (window as any).__ACHOUR_EXTRACTION_PROGRESS__ = null;
+
+    const currentPl = activePlaylistRef.current;
+    const pid = progress.playlistId || currentPl?.id || '';
+    const isStalker = currentPl?.type === 'stalker';
+    const wasDismissed = pid ? dismissedExtractionRef.current.has(pid) : false;
+
+    if (isStalker && !wasDismissed) {
+      setExtractionProgress({
+        ...progress,
+        liveReady: true,
+        movieReady: true,
+        seriesReady: true
+      });
+      setShowExtractionModal(true);
+      completedCloseTimerRef.current = setTimeout(() => {
+        setShowExtractionModal(false);
+        setExtractionProgress(null);
+        completedCloseTimerRef.current = null;
+      }, 900);
+      return;
+    }
+
+    setShowExtractionModal(false);
+    setExtractionProgress(null);
+  };
+
+  useEffect(() => {
+    return () => clearCompletedCloseTimer();
+  }, []);
 
   const active3DStyle = React.useMemo(() => {
     return ICON_3D_STYLES.find(s => s.id === (settings.icon3DStyle || 'style-gold-3d')) || ICON_3D_STYLES[0];
@@ -166,12 +210,10 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
     const handleProgressEvent = (e: any) => {
       if (e.detail) {
         if (e.detail.stage === 'completed') {
-          setPausedExtraction(null);
-          (window as any).__ACHOUR_EXTRACTION_PROGRESS__ = null;
-          setShowExtractionModal(false);
-          setExtractionProgress(null);
+          handleExtractionCompleted(e.detail);
           return;
         }
+        clearCompletedCloseTimer();
         if (e.detail.stage === 'paused') {
           setPausedExtraction(e.detail);
         } else {
@@ -231,12 +273,10 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
         }
         await ExtractionService.extract(activePlaylistData, (progress) => {
           if (progress.stage === 'completed') {
-            setPausedExtraction(null);
-            (window as any).__ACHOUR_EXTRACTION_PROGRESS__ = null;
-            setShowExtractionModal(false);
-            setExtractionProgress(null);
+            handleExtractionCompleted(progress);
             return;
           }
+          clearCompletedCloseTimer();
           if (progress.stage === 'paused') {
             setPausedExtraction(progress);
           }
@@ -1124,7 +1164,11 @@ if (currentView === 'settings') return (
                   dismissedExtractionRef.current.delete(activePlaylistData.id);
                   setShowExtractionModal(true);
                   await ExtractionService.extract(activePlaylistData, (p) => {
-                    if (p.stage === 'completed') setPausedExtraction(null);
+                    if (p.stage === 'completed') {
+                      handleExtractionCompleted(p);
+                      return;
+                    }
+                    clearCompletedCloseTimer();
                     setExtractionProgress(p);
                   }, false);
                 }}
@@ -1297,12 +1341,10 @@ if (currentView === 'settings') return (
                   setShowExtractionModal(true);
                   await ExtractionService.extract(activePlaylistData, (progress) => {
                     if (progress.stage === 'completed') {
-                      setPausedExtraction(null);
-                      (window as any).__ACHOUR_EXTRACTION_PROGRESS__ = null;
-                      setShowExtractionModal(false);
-                      setExtractionProgress(null);
+                      handleExtractionCompleted(progress);
                       return;
                     }
+                    clearCompletedCloseTimer();
                     setExtractionProgress(progress);
                   }, false);
                 }
@@ -1313,12 +1355,10 @@ if (currentView === 'settings') return (
                   setShowExtractionModal(true);
                   await ExtractionService.extract(activePlaylistData, (progress) => {
                     if (progress.stage === 'completed') {
-                      setPausedExtraction(null);
-                      (window as any).__ACHOUR_EXTRACTION_PROGRESS__ = null;
-                      setShowExtractionModal(false);
-                      setExtractionProgress(null);
+                      handleExtractionCompleted(progress);
                       return;
                     }
+                    clearCompletedCloseTimer();
                     setExtractionProgress(progress);
                   }, true);
                 }

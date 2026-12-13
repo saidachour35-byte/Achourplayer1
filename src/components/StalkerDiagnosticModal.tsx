@@ -34,8 +34,13 @@ export default function StalkerDiagnosticModal({
 
   useEffect(() => {
     if (!isOpen) return;
-    setReport(getStalkerDiagnosticReportData());
-    setReportText(getStalkerDiagnosticReport());
+    const syncDiagnosticReport = () => {
+      setReport(getStalkerDiagnosticReportData());
+      setReportText(getStalkerDiagnosticReport());
+    };
+    syncDiagnosticReport();
+
+    window.addEventListener('achour_stalker_diag_updated', syncDiagnosticReport);
 
     const unregister = pushBackHandler(() => {
       onClose();
@@ -48,6 +53,7 @@ export default function StalkerDiagnosticModal({
     }, 80);
 
     return () => {
+      window.removeEventListener('achour_stalker_diag_updated', syncDiagnosticReport);
       unregister();
       clearTimeout(tmr);
     };
