@@ -183,8 +183,66 @@ const SettingsTimePreview = React.memo(({
   );
 });
 
+const LANGUAGE_OPTIONS: Array<{
+  code: Language;
+  label: string;
+  subKey: 'lang_en_sub' | 'lang_ar_sub' | 'lang_fr_sub' | 'lang_de_sub';
+}> = [
+  { code: 'en', label: 'English', subKey: 'lang_en_sub' },
+  { code: 'ar', label: 'العربية', subKey: 'lang_ar_sub' },
+  { code: 'fr', label: 'Français', subKey: 'lang_fr_sub' },
+  { code: 'de', label: 'Deutsch', subKey: 'lang_de_sub' },
+];
 
-
+function LanguageFlag({ code, className = 'w-5 h-3.5' }: { code: Language; className?: string }) {
+  const sharedCls = `${className} rounded-[3px] overflow-hidden ring-1 ring-white/20 shrink-0 inline-block shadow-sm`;
+  if (code === 'ar') {
+    // Lebanon flag
+    return (
+      <svg viewBox="0 0 24 16" className={sharedCls} aria-hidden="true">
+        <rect width="24" height="4" y="0" fill="#ED1C24" />
+        <rect width="24" height="8" y="4" fill="#FFFFFF" />
+        <rect width="24" height="4" y="12" fill="#ED1C24" />
+        <path
+          d="M12 4.6L10.3 6.8H11.2L9.7 8.7H10.9L9.2 10.6H11.5V11.6H12.5V10.6H14.8L13.1 8.7H14.3L12.8 6.8H13.7L12 4.6Z"
+          fill="#00A651"
+        />
+      </svg>
+    );
+  }
+  if (code === 'de') {
+    // Germany flag
+    return (
+      <svg viewBox="0 0 24 16" className={sharedCls} aria-hidden="true">
+        <rect width="24" height="5.34" y="0" fill="#000000" />
+        <rect width="24" height="5.34" y="5.33" fill="#DD0000" />
+        <rect width="24" height="5.34" y="10.67" fill="#FFCE00" />
+      </svg>
+    );
+  }
+  if (code === 'fr') {
+    // France flag
+    return (
+      <svg viewBox="0 0 24 16" className={sharedCls} aria-hidden="true">
+        <rect width="8" height="16" x="0" fill="#002395" />
+        <rect width="8" height="16" x="8" fill="#FFFFFF" />
+        <rect width="8" height="16" x="16" fill="#ED2939" />
+      </svg>
+    );
+  }
+  // United Kingdom flag
+  return (
+    <svg viewBox="0 0 24 16" className={sharedCls} aria-hidden="true">
+      <rect width="24" height="16" fill="#012169" />
+      <path d="M0 0L24 16M24 0L0 16" stroke="#FFFFFF" strokeWidth="3.2" />
+      <path d="M0 0L24 16M24 0L0 16" stroke="#C8102E" strokeWidth="1.5" />
+      <rect width="24" height="4.4" y="5.8" fill="#FFFFFF" />
+      <rect width="4.4" height="16" x="9.8" fill="#FFFFFF" />
+      <rect width="24" height="2.6" y="6.7" fill="#C8102E" />
+      <rect width="2.6" height="16" x="10.7" fill="#C8102E" />
+    </svg>
+  );
+}
 
 export default function SettingsView({ onBack, settings, onUpdateSettings, userId }: SettingsViewProps) {
   const [subView, setSubView] = useState<SettingsSubView>('main');
@@ -1000,20 +1058,32 @@ export default function SettingsView({ onBack, settings, onUpdateSettings, userI
       ? Math.max(0, Math.min(100, Math.round(settings.backgroundOpacity)))
       : 62;
 
+  const currentLanguageOption = LANGUAGE_OPTIONS.find((l) => l.code === settings.language) || LANGUAGE_OPTIONS[0];
+
   // Grouped settings for structured display (each customization option has its own independent tile)
   const settingsGroups: Array<{
     title: string;
     items: Array<{
       icon: React.ComponentType<any>;
       label: string;
-      subLabel?: string;
+      subLabel?: React.ReactNode;
       action: () => void;
     }>;
   }> = [
     {
       title: t('settings_group_system'),
       items: [
-        { icon: Globe, label: t('language'), action: () => navigateToSubView('language') },
+        {
+          icon: Globe,
+          label: t('language'),
+          subLabel: (
+            <span className="inline-flex items-center justify-center gap-1.5 max-w-full">
+              <LanguageFlag code={currentLanguageOption.code} className="w-4 h-[11px]" />
+              <span className="truncate">{currentLanguageOption.label}</span>
+            </span>
+          ),
+          action: () => navigateToSubView('language')
+        },
         { icon: Clock, label: t('time_format'), action: () => navigateToSubView('time') },
         { icon: Tv, label: t('auto_open_last_channel'), action: () => navigateToSubView('last-channel') },
         { icon: Trash2, label: t('clear_movie_history'), action: () => setConfirmClearType('movie') },
@@ -1115,18 +1185,18 @@ export default function SettingsView({ onBack, settings, onUpdateSettings, userI
     return (
       <SubViewContainer title={t('language')} onBack={() => setSubView('main')} isRtl={isRtl} backLabel={t('back')}>
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
-          {[
-            { code: 'en', label: 'English', name: t('lang_en_sub'), flag: '🇬🇧' },
-            { code: 'ar', label: 'العربية', name: t('lang_ar_sub'), flag: '🇸🇦' },
-            { code: 'fr', label: 'Français', name: t('lang_fr_sub'), flag: '🇫🇷' },
-            { code: 'de', label: 'Deutsch', name: t('lang_de_sub'), flag: '🇩🇪' },
-          ].map((lang) => (
+          {LANGUAGE_OPTIONS.map((lang) => (
             <TileOptionButton
               key={lang.code}
-              title={`${lang.flag} ${lang.label}`}
-              subtitle={lang.name}
+              title={
+                <span className="inline-flex items-center gap-2">
+                  <LanguageFlag code={lang.code} className="w-5 h-3.5" />
+                  <span>{lang.label}</span>
+                </span>
+              }
+              subtitle={t(lang.subKey)}
               active={settings.language === lang.code}
-              onClick={() => handleLanguageSelect(lang.code as Language)}
+              onClick={() => handleLanguageSelect(lang.code)}
               isRtl={isRtl}
             />
           ))}
@@ -2424,7 +2494,7 @@ function TileOptionButton({
   onClick,
   isRtl
 }: {
-  title: string;
+  title: React.ReactNode;
   subtitle?: string;
   active: boolean;
   onClick: () => void;

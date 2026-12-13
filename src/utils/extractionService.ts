@@ -1489,14 +1489,14 @@ export class ExtractionService {
           },
           latencyMs: { min: 0, avg: 0, p50: 0, p95: 0, max: 0, sumAllRequestsMs: 0 },
           concurrency: {
-            configuredGlobal: 16,
-            categoryLimit: 6,
-            perCategoryPageLimit: 4,
+            configuredGlobal: 10,
+            categoryLimit: 4,
+            perCategoryPageLimit: 3,
             observedPeakHttpConcurrency: 0,
             effectiveSpeedupRatio: 1,
             executionPattern: 'parallel_shared_pool',
-            minAdaptiveGlobal: 16,
-            finalAdaptiveGlobal: 16,
+            minAdaptiveGlobal: 10,
+            finalAdaptiveGlobal: 10,
             rateLimit429Count: 0
           },
           duplicationAndWaste: {
@@ -1954,10 +1954,16 @@ export class ExtractionService {
         const sFrac = sReady ? 1 : (counts.series > 0 ? Math.min(1, counts.series / sDenom) : 0);
         const pct = Math.min(97, 52 + Math.round(((mFrac + sFrac) / 2) * 45));
 
+        const statusMsg = !mReady
+          ? `جاري استخراج وحفظ الأفلام (${counts.movie})...`
+          : !sReady
+            ? `اكتملت الأفلام (${counts.movie}) — جاري استخراج وحفظ المسلسلات (${counts.series})...`
+            : `اكتملت المكتبة — أفلام: ${counts.movie} | مسلسلات: ${counts.series}`;
+
         emitStalkerProgress({
           stage: 'saving',
           percent: pct,
-          message: `جاري استخراج المكتبة... أفلام: ${counts.movie} | مسلسلات: ${counts.series}`,
+          message: statusMsg,
           counts: { ...counts },
           liveReady: true,
           movieReady: mReady,
@@ -1971,7 +1977,9 @@ export class ExtractionService {
         emitStalkerProgress({
           stage: 'downloading',
           percent: 52,
-          message: 'جاري استخراج مكتبة الأفلام والمسلسلات بالتوازي...',
+          message: !skipVodAlreadyReady
+            ? 'جاري استخراج وحفظ الأفلام...'
+            : 'جاري استخراج وحفظ المسلسلات...',
           counts: { ...counts },
           liveReady: true,
           movieReady: skipVodAlreadyReady,
@@ -2007,9 +2015,9 @@ export class ExtractionService {
               includeSeries: !skipSeriesAlreadyReady,
               vodCategoryIds: movieCatsKnown,
               resumeState: runtimeResumeState,
-              globalConcurrencyLimit: 16,
-              categoryConcurrencyLimit: 6,
-              perCategoryPageConcurrencyLimit: 4,
+              globalConcurrencyLimit: 10,
+              categoryConcurrencyLimit: 4,
+              perCategoryPageConcurrencyLimit: 3,
               signal,
               onVodBatch: async (moviesBatch, _hybridBatch, totalExpected) => {
                 if (totalExpected && totalExpected > movieExpectedTotal) {

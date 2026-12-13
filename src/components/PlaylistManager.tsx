@@ -7,7 +7,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { 
   ChevronLeft, Plus, Trash2, Globe, Server, Link as LinkIcon, 
   Upload, CheckCircle2, Check, Lock, Tv, AlertCircle, Copy, Eye, 
-  EyeOff, FileText, Sparkles, RefreshCw, Layers, ShieldCheck, Film, Clapperboard, Activity
+  EyeOff, FileText, Sparkles, RefreshCw, Layers, ShieldCheck, Film, Clapperboard
 } from 'lucide-react';
 import axios from 'axios';
 import { AppSettings, Playlist, PlaylistType } from '../types';
@@ -20,7 +20,6 @@ import { testXtreamConnection, iptvGlobalCache } from '../utils/iptv';
 import { initDB, clearPlaylistData, getPlaylistExtractionStatus } from '../lib/db';
 import { ExtractionService, ExtractionProgress } from '../utils/extractionService';
 import ExtractionProgressModal from './ExtractionProgressModal';
-import StalkerDiagnosticModal from './StalkerDiagnosticModal';
 import { isValidStalkerMac, normalizeStalkerMac, normalizeStalkerPortalUrl } from '../utils/stalker';
 
 interface PlaylistManagerProps {
@@ -69,7 +68,6 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
 
   // Link Inspector & View Modal state
   const [inspectPlaylist, setInspectPlaylist] = useState<Playlist | null>(null);
-  const [diagPlaylist, setDiagPlaylist] = useState<Playlist | null>(null);
   const [showPassword, setShowPassword] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [uploadSuccessToast, setUploadSuccessToast] = useState<string | null>(null);
@@ -864,23 +862,6 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
                           </button>
                         )}
 
-                        {/* Stalker Expiry Diagnostic Report Button */}
-                        {p.type === 'stalker' && (
-                          <button
-                            type="button"
-                            data-tv-focusable="true"
-                            tabIndex={0}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setDiagPlaylist(p);
-                            }}
-                            className="p-2 text-zinc-300 hover:text-gold hover:bg-gold/10 rounded-xl transition-colors cursor-pointer"
-                            title={isRtl ? 'تشخيص انتهاء الاشتراك' : 'Diagnose Expiry'}
-                          >
-                            <Activity size={16} />
-                          </button>
-                        )}
-
                         {/* Inspect Link Button */}
                         <button
                           data-tv-focusable="true"
@@ -1275,22 +1256,6 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
                   >
                     {isRtl ? 'تفعيل هذه القائمة الآن' : 'Activate Playlist'}
                   </button>
-                  {inspectPlaylist.type === 'stalker' && (
-                    <button
-                      type="button"
-                      data-tv-focusable="true"
-                      tabIndex={0}
-                      onClick={() => {
-                        const target = inspectPlaylist;
-                        setInspectPlaylist(null);
-                        setDiagPlaylist(target);
-                      }}
-                      className="px-3 py-2 bg-white/10 text-gold rounded-lg text-xs font-medium hover:bg-white/20 transition-all cursor-pointer flex items-center gap-1.5"
-                    >
-                      <Activity size={14} />
-                      <span>{isRtl ? 'تشخيص الاشتراك' : 'Diagnose'}</span>
-                    </button>
-                  )}
                 </div>
                 <button
                   data-tv-focusable="true"
@@ -1387,14 +1352,6 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
           />
         )}
       </AnimatePresence>
-
-      {/* Stalker Subscription Expiry Diagnostic Modal */}
-      <StalkerDiagnosticModal
-        isOpen={Boolean(diagPlaylist)}
-        playlist={diagPlaylist}
-        language={settings.language}
-        onClose={() => setDiagPlaylist(null)}
-      />
     </div>
   );
 }
