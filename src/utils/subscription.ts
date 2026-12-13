@@ -119,7 +119,14 @@ export const parseExpiryDate = (
   const diffMs = dateObj.getTime() - now;
   const daysRemaining = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
   const resolvedLang = language === true ? 'ar' : language === false ? 'en' : language;
-  const locale = resolvedLang === 'ar' ? 'ar-EG' : resolvedLang === 'fr' ? 'fr-FR' : 'en-GB';
+  const locale =
+    resolvedLang === 'ar'
+      ? 'ar-EG'
+      : resolvedLang === 'fr'
+        ? 'fr-FR'
+        : resolvedLang === 'de'
+          ? 'de-DE'
+          : 'en-GB';
   let formattedDate = '';
   try {
     formattedDate = dateObj.toLocaleDateString(locale, {
@@ -140,14 +147,23 @@ export const parseExpiryDate = (
 };
 
 export const fetchLiveSubscriptionExpiry = async (
-  playlist: Playlist
+  playlist: Playlist,
+  forceRefresh = false
 ): Promise<string | number | null> => {
   if (!playlist) return null;
 
   if (playlist.type === 'stalker' && (playlist.url || playlist.portal) && playlist.macAddress) {
     try {
-      const auth = await authenticateStalkerPortal(playlist.url || playlist.portal || '', playlist.macAddress, true);
-      return auth.expDate || null;
+      const portal = playlist.url || playlist.portal || '';
+      const auth = await authenticateStalkerPortal(portal, playlist.macAddress, forceRefresh);
+      if (auth.expDate) return auth.expDate;
+      // If cached/inflight auth succeeded earlier without expDate and caller did not already force refresh,
+      // give one fresh account_info/handshake check if auth didn't carry expDate.
+      if (!forceRefresh) {
+        const freshAuth = await authenticateStalkerPortal(portal, playlist.macAddress, true);
+        return freshAuth.expDate || null;
+      }
+      return null;
     } catch {
       return null;
     }

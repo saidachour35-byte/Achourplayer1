@@ -815,12 +815,12 @@ const computeLatencyPercentiles = (durations: number[]): StalkerExtractionPerfRe
   };
 };
 
-let stalkerExtractionConcurrency = 10;
+let stalkerExtractionConcurrency = 20;
 export const getStalkerExtractionConcurrency = (): number => stalkerExtractionConcurrency;
 export const setStalkerExtractionConcurrency = (limit: number): void => {
   const num = Number(limit);
   if (!Number.isFinite(num)) return;
-  stalkerExtractionConcurrency = Math.max(1, Math.min(24, Math.floor(num)));
+  stalkerExtractionConcurrency = Math.max(1, Math.min(32, Math.floor(num)));
 };
 
 const activePauseHandles = new Set<symbol>();
@@ -1449,7 +1449,10 @@ export async function stalkerRequest(
       const isDnsHostFailureText = (msg?: string): boolean =>
         Boolean(msg && /unable to resolve host|unknownhost|no address associated|enotfound|eai_again|err_name_not_resolved/i.test(msg));
 
-      for (const endpoint of candidates) {
+      const isPagingAction = queryParams.action === 'get_ordered_list';
+      const effectiveCandidates = cachedEp && isPagingAction ? [cachedEp] : candidates;
+
+      for (const endpoint of effectiveCandidates) {
         if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
         const qs = new URLSearchParams(queryParams).toString();
         const targetUrl = `${endpoint}${endpoint.includes('?') ? '&' : '?'}${qs}`;
@@ -3752,23 +3755,23 @@ class AdaptiveConcurrencyController {
   private rateLimitHits = 0;
   cooldownUntil = 0;
 
-  constructor(baseGlobal = 10, baseCategory = 4, basePerCat = 3) {
-    this.baseGlobal = Math.max(1, Math.min(24, Math.floor(baseGlobal)));
-    this.baseCategory = Math.max(1, Math.min(12, Math.floor(baseCategory)));
-    this.basePerCat = Math.max(1, Math.min(6, Math.floor(basePerCat)));
+  constructor(baseGlobal = 20, baseCategory = 8, basePerCat = 5) {
+    this.baseGlobal = Math.max(1, Math.min(32, Math.floor(baseGlobal)));
+    this.baseCategory = Math.max(1, Math.min(16, Math.floor(baseCategory)));
+    this.basePerCat = Math.max(1, Math.min(8, Math.floor(basePerCat)));
     this.effectiveMaxGlobal = this.baseGlobal;
-    this.currentGlobal = Math.min(this.baseGlobal, Math.max(4, Math.ceil(this.baseGlobal * 0.6)));
-    this.currentCategory = Math.min(this.baseCategory, Math.max(2, Math.ceil(this.currentGlobal / 2)));
-    this.currentPerCat = Math.min(this.basePerCat, this.currentGlobal >= 5 ? this.basePerCat : 1);
+    this.currentGlobal = this.baseGlobal;
+    this.currentCategory = this.baseCategory;
+    this.currentPerCat = this.basePerCat;
   }
 
   onSuccess(): void {
     if (Date.now() < this.cooldownUntil) return;
     this.successStreak++;
-    if (this.successStreak >= 8 && this.currentGlobal < this.effectiveMaxGlobal) {
+    if (this.successStreak >= 4 && this.currentGlobal < this.effectiveMaxGlobal) {
       this.currentGlobal = Math.min(this.effectiveMaxGlobal, this.currentGlobal + 1);
       this.currentCategory = Math.min(this.baseCategory, Math.max(2, Math.ceil(this.currentGlobal / 2)));
-      this.currentPerCat = Math.min(this.basePerCat, this.currentGlobal >= 5 ? this.basePerCat : 1);
+      this.currentPerCat = Math.min(this.basePerCat, Math.max(2, Math.ceil(this.currentGlobal / 4)));
       this.successStreak = 0;
     }
   }
@@ -3801,18 +3804,20 @@ class AdaptiveConcurrencyController {
     this.successStreak = 0;
     if (isRateLimit) {
       this.rateLimitHits++;
-      this.currentGlobal = Math.max(2, Math.floor(this.currentGlobal / 2));
-      if (this.rateLimitHits >= 2) {
-        this.effectiveMaxGlobal = Math.max(4, Math.min(this.effectiveMaxGlobal, this.currentGlobal + 2));
+      this.currentGlobal = Math.max(10, Math.floor(this.currentGlobal * 0.85));
+      if (this.rateLimitHits >= 3) {
+        this.effectiveMaxGlobal = Math.max(12, Math.min(this.effectiveMaxGlobal, this.currentGlobal + 2));
       }
       this.currentCategory = Math.max(1, Math.min(this.baseCategory, Math.ceil(this.currentGlobal / 2)));
-      this.currentPerCat = this.currentGlobal <= 4 ? 1 : Math.min(this.basePerCat, 2);
-      this.cooldownUntil = Math.max(this.cooldownUntil, Date.now() + 2200);
-    } else if (isNetworkOrDns || isTransient) {
-      this.currentGlobal = Math.max(2, Math.floor(this.currentGlobal * 0.6));
+      this.currentPerCat = Math.max(1, Math.min(this.basePerCat, Math.ceil(this.currentGlobal / 4)));
+      this.cooldownUntil = Math.max(this.cooldownUntil, Date.now() + 600);
+    } else if (isTransient) {
+      if (this.currentGlobal > 14) {
+        this.currentGlobal = Math.max(12, this.currentGlobal - 1);
+      }
       this.currentCategory = Math.max(1, Math.min(this.baseCategory, Math.ceil(this.currentGlobal / 2)));
-      this.currentPerCat = this.currentGlobal <= 3 ? 1 : Math.min(this.basePerCat, 2);
-      this.cooldownUntil = Math.max(this.cooldownUntil, Date.now() + (isNetworkOrDns ? 1500 : 600));
+      this.currentPerCat = Math.max(1, Math.min(this.basePerCat, Math.ceil(this.currentGlobal / 4)));
+      this.cooldownUntil = Math.max(this.cooldownUntil, Date.now() + 80);
     }
     return isRateLimit;
   }
@@ -3820,9 +3825,9 @@ class AdaptiveConcurrencyController {
   resetForNextSection(): void {
     this.successStreak = 0;
     this.cooldownUntil = 0;
-    this.currentGlobal = Math.min(this.effectiveMaxGlobal, Math.max(4, Math.ceil(this.effectiveMaxGlobal * 0.6)));
-    this.currentCategory = Math.min(this.baseCategory, Math.max(2, Math.ceil(this.currentGlobal / 2)));
-    this.currentPerCat = Math.min(this.basePerCat, this.currentGlobal >= 5 ? this.basePerCat : 1);
+    this.currentGlobal = this.effectiveMaxGlobal;
+    this.currentCategory = this.baseCategory;
+    this.currentPerCat = this.basePerCat;
   }
 }
 
@@ -3882,7 +3887,9 @@ const buildOrderedCategoryQuery = (
         sortby: 'added',
         fav: '0',
         hd: '0',
-        not_ended: '0'
+        not_ended: '0',
+        p_num: '100',
+        max_page_items: '100'
       }
     : {
         type: reqType,
@@ -3895,7 +3902,9 @@ const buildOrderedCategoryQuery = (
         sortby: 'added',
         fav: '0',
         hd: '0',
-        not_ended: '0'
+        not_ended: '0',
+        p_num: '100',
+        max_page_items: '100'
       };
 
 const pageQuickSignature = (items: any[]): string =>
@@ -3929,7 +3938,7 @@ export async function fetchStalkerVodAndSeriesCatalog(
   let duplicateVodItemsSkipped = 0;
   let rawSeriesItemsReceived = 0;
   let duplicateSeriesItemsSkipped = 0;
-  let minAdaptiveGlobal = Math.max(1, Math.min(24, options.globalConcurrencyLimit ?? (getStalkerExtractionConcurrency() || 10)));
+  let minAdaptiveGlobal = Math.max(1, Math.min(32, options.globalConcurrencyLimit ?? (getStalkerExtractionConcurrency() || 20)));
   let phase1VodRejectReason: string | null = null;
   let phase1VodWastedRequests = 0;
   let phase1VodWastedMs = 0;
@@ -4277,11 +4286,11 @@ export async function fetchStalkerVodAndSeriesCatalog(
   };
 
   const configuredGlobal =
-    options.globalConcurrencyLimit ?? Math.max(1, Math.min(24, getStalkerExtractionConcurrency() || 10));
+    options.globalConcurrencyLimit ?? Math.max(1, Math.min(32, getStalkerExtractionConcurrency() || 20));
   const adaptive = new AdaptiveConcurrencyController(
     configuredGlobal,
-    options.categoryConcurrencyLimit ?? 4,
-    options.perCategoryPageConcurrencyLimit ?? 3
+    options.categoryConcurrencyLimit ?? 8,
+    options.perCategoryPageConcurrencyLimit ?? 5
   );
 
   const vodCatMap = new Map(vodCategories.map((c) => [c.category_id, c.category_name]));
@@ -4531,7 +4540,7 @@ export async function fetchStalkerVodAndSeriesCatalog(
         pendingBatchCallbacks = Math.max(0, pendingBatchCallbacks - 1);
       }
     });
-    if (pendingBatchCallbacks >= 12) {
+    if (pendingBatchCallbacks >= 100) {
       await batchEmitChain;
     }
   };
@@ -4911,6 +4920,14 @@ export async function fetchStalkerVodAndSeriesCatalog(
       promoteDelayed();
       if (Date.now() < adaptive.cooldownUntil) return null;
       if (activeGlobalCount >= adaptive.currentGlobal) return null;
+
+      if (readyQueue.length > 0 && readyQueue[0].isWildcard) {
+        const cand = readyQueue.shift()!;
+        if (abortedCats.has(cand.categoryKey)) {
+          return pickEligibleTask();
+        }
+        return cand;
+      }
 
       for (let i = 0; i < readyQueue.length; i++) {
         const cand = readyQueue[i];

@@ -311,6 +311,7 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
         setPlaylists(safeHydrated);
         try {
           localStorage.setItem('achour_local_playlists', JSON.stringify(safeHydrated));
+          window.dispatchEvent(new CustomEvent('achour_playlists_updated'));
         } catch {}
       }).catch(() => {});
     } catch (err) {
@@ -522,6 +523,11 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
               const updated = list.map(it => it.id === canonicalId ? { ...it, expDate: liveExp } : it);
               localStorage.setItem('achour_local_playlists', JSON.stringify(updated));
               setPlaylists(updated);
+              window.dispatchEvent(
+                new CustomEvent('achour_playlists_updated', {
+                  detail: { playlistId: canonicalId, expDate: liveExp }
+                })
+              );
             } catch {}
           }
         } catch {}

@@ -1598,6 +1598,13 @@ export class ExtractionService {
             localStorage.setItem('achour_local_playlists', JSON.stringify(updated));
           }
         }
+        if (auth.expDate && typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('achour_playlists_updated', {
+              detail: { playlistId, expDate: auth.expDate }
+            })
+          );
+        }
       } catch {}
 
       let liveCatsRaw: any[] = [];
@@ -2015,9 +2022,9 @@ export class ExtractionService {
               includeSeries: !skipSeriesAlreadyReady,
               vodCategoryIds: movieCatsKnown,
               resumeState: runtimeResumeState,
-              globalConcurrencyLimit: 10,
-              categoryConcurrencyLimit: 4,
-              perCategoryPageConcurrencyLimit: 3,
+              globalConcurrencyLimit: 20,
+              categoryConcurrencyLimit: 8,
+              perCategoryPageConcurrencyLimit: 5,
               signal,
               onVodBatch: async (moviesBatch, _hybridBatch, totalExpected) => {
                 if (totalExpected && totalExpected > movieExpectedTotal) {

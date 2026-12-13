@@ -291,6 +291,33 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
   }, [activePlaylistData?.id, startupSplashComplete]);
 
 
+  const syncActivePlaylistState = (nextPlaylist: Playlist | null) => {
+    if (!nextPlaylist) {
+      setActivePlaylistName('');
+      setActivePlaylistData(null);
+      return;
+    }
+    setActivePlaylistName(nextPlaylist.name || 'IPTV');
+    setActivePlaylistData((prev) => {
+      if (
+        prev &&
+        prev.id === nextPlaylist.id &&
+        prev.name === nextPlaylist.name &&
+        prev.type === nextPlaylist.type &&
+        prev.url === nextPlaylist.url &&
+        prev.portal === nextPlaylist.portal &&
+        prev.macAddress === nextPlaylist.macAddress &&
+        prev.expDate === nextPlaylist.expDate
+      ) {
+        return prev;
+      }
+      if (prev && prev.id === nextPlaylist.id && !nextPlaylist.expDate && prev.expDate && parseExpiryDate(prev.expDate).hasDate) {
+        return { ...nextPlaylist, expDate: prev.expDate };
+      }
+      return nextPlaylist;
+    });
+  };
+
   const fetchActivePlaylist = async () => {
     try {
       let deletedIds = new Set<string>();
@@ -310,8 +337,7 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
       if (settings.activePlaylistId && !deletedIds.has(settings.activePlaylistId)) {
         const localFound = localList.find(p => p.id === settings.activePlaylistId);
         if (localFound) {
-          setActivePlaylistName(localFound.name || 'IPTV');
-          setActivePlaylistData(localFound);
+          syncActivePlaylistState(localFound);
           return;
         }
 
@@ -320,8 +346,7 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
             const snap = await getDoc(doc(db, 'playlists', settings.activePlaylistId));
             if (snap.exists() && !deletedIds.has(snap.id)) {
               const data = { id: snap.id, ...snap.data() } as Playlist;
-              setActivePlaylistName(data.name || 'IPTV');
-              setActivePlaylistData(data);
+              syncActivePlaylistState(data);
               return;
             }
           } catch (e) {
@@ -332,8 +357,7 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
 
       // Check local list fallback before querying Firestore so we prefer current local state
       if (localList.length > 0) {
-        setActivePlaylistName(localList[0].name || 'IPTV');
-        setActivePlaylistData(localList[0]);
+        syncActivePlaylistState(localList[0]);
         if (settings.activePlaylistId !== localList[0].id) {
           onUpdateSettings(prev => ({ ...prev, activePlaylistId: localList[0].id }));
         }
@@ -349,8 +373,7 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
           const validDoc = res.docs.find(d => !deletedIds.has(d.id));
           if (validDoc) {
             const first = { id: validDoc.id, ...validDoc.data() } as Playlist;
-            setActivePlaylistName(first.name || 'IPTV');
-            setActivePlaylistData(first);
+            syncActivePlaylistState(first);
             onUpdateSettings(prev => ({ ...prev, activePlaylistId: first.id }));
             return;
           }
@@ -359,8 +382,7 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
         }
       }
 
-      setActivePlaylistName('');
-      setActivePlaylistData(null);
+      syncActivePlaylistState(null);
     } catch (err) {
       console.warn('Could not fetch active playlist name', err);
     }
@@ -375,6 +397,38 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
     fetchActivePlaylist();
   }, [userId, settings.activePlaylistId]);
 
+  // Refresh activePlaylistData whenever returning to Home or when playlists are hydrated in background
+  useEffect(() => {
+    if (currentView === 'home') {
+      fetchActivePlaylist();
+    }
+  }, [currentView]);
+
+  useEffect(() => {
+    const handlePlaylistsUpdated = (e: any) => {
+      const detail = e?.detail;
+      if (detail?.playlistId && detail?.expDate) {
+        setActivePlaylistData((prev) =>
+          prev && prev.id === detail.playlistId && prev.expDate !== detail.expDate
+            ? { ...prev, expDate: detail.expDate }
+            : prev
+        );
+      }
+      fetchActivePlaylist();
+    };
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key === 'achour_local_playlists') {
+        fetchActivePlaylist();
+      }
+    };
+    window.addEventListener('achour_playlists_updated', handlePlaylistsUpdated);
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      window.removeEventListener('achour_playlists_updated', handlePlaylistsUpdated);
+      window.removeEventListener('storage', handleStorage);
+    };
+  }, [userId, settings.activePlaylistId]);
+
 
   // Compute real subscription info strictly extracted from the active link
   const parsedSubscription = React.useMemo(() => {
@@ -387,53 +441,74 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
 
 
   // Background fetch/sync of live subscription expiration if missing or invalid
-  const syncedExpiryIdsRef = useRef<Set<string>>(new Set());
+  const expirySyncStateRef = useRef<Map<string, { lastAttemptAt: number; inFlight: boolean; attempts: number }>>(new Map());
   useEffect(() => {
     if (!activePlaylistData) return;
     const hasValidExisting =
       activePlaylistData.expDate !== undefined &&
       activePlaylistData.expDate !== null &&
       parseExpiryDate(activePlaylistData.expDate, settings.language).hasDate;
-    if (hasValidExisting || syncedExpiryIdsRef.current.has(activePlaylistData.id)) return;
+    if (hasValidExisting) {
+      expirySyncStateRef.current.delete(activePlaylistData.id);
+      return;
+    }
 
-    syncedExpiryIdsRef.current.add(activePlaylistData.id);
     const playlistId = activePlaylistData.id;
+    const prevSync = expirySyncStateRef.current.get(playlistId);
+    const now = Date.now();
+    if (prevSync?.inFlight) return;
+    if (prevSync && now - prevSync.lastAttemptAt < 15000) return;
+
+    const attempts = (prevSync?.attempts || 0) + 1;
+    expirySyncStateRef.current.set(playlistId, {
+      lastAttemptAt: now,
+      inFlight: true,
+      attempts
+    });
     const hadStaleInvalid = activePlaylistData.expDate !== undefined && activePlaylistData.expDate !== null;
 
-    fetchLiveSubscriptionExpiry(activePlaylistData).then((exp) => {
-      if (exp !== null && exp !== undefined && parseExpiryDate(exp, settings.language).hasDate) {
-        setActivePlaylistData((prev) => (prev && prev.id === playlistId ? { ...prev, expDate: exp } : prev));
-        try {
-          const rawLocal = localStorage.getItem('achour_local_playlists');
-          if (rawLocal) {
-            const list: Playlist[] = JSON.parse(rawLocal);
-            const updated = list.map((p) => (p.id === playlistId ? { ...p, expDate: exp } : p));
-            localStorage.setItem('achour_local_playlists', JSON.stringify(updated));
-          }
-        } catch (e) {}
-      } else if (hadStaleInvalid) {
-        setActivePlaylistData((prev) => {
-          if (!prev || prev.id !== playlistId) return prev;
-          const copy = { ...prev };
-          delete copy.expDate;
-          return copy;
-        });
-        try {
-          const rawLocal = localStorage.getItem('achour_local_playlists');
-          if (rawLocal) {
-            const list: Playlist[] = JSON.parse(rawLocal);
-            const updated = list.map((p) => {
-              if (p.id !== playlistId) return p;
-              const copy = { ...p };
-              delete copy.expDate;
-              return copy;
-            });
-            localStorage.setItem('achour_local_playlists', JSON.stringify(updated));
-          }
-        } catch (e) {}
-      }
-    }).catch(() => {});
-  }, [activePlaylistData?.id, activePlaylistData?.url, settings.language]);
+    fetchLiveSubscriptionExpiry(activePlaylistData, attempts > 1)
+      .then((exp) => {
+        if (exp !== null && exp !== undefined && parseExpiryDate(exp, settings.language).hasDate) {
+          setActivePlaylistData((prev) => (prev && prev.id === playlistId ? { ...prev, expDate: exp } : prev));
+          try {
+            const rawLocal = localStorage.getItem('achour_local_playlists');
+            if (rawLocal) {
+              const list: Playlist[] = JSON.parse(rawLocal);
+              const updated = list.map((p) => (p.id === playlistId ? { ...p, expDate: exp } : p));
+              localStorage.setItem('achour_local_playlists', JSON.stringify(updated));
+            }
+          } catch (e) {}
+        } else if (hadStaleInvalid) {
+          setActivePlaylistData((prev) => {
+            if (!prev || prev.id !== playlistId) return prev;
+            const copy = { ...prev };
+            delete copy.expDate;
+            return copy;
+          });
+          try {
+            const rawLocal = localStorage.getItem('achour_local_playlists');
+            if (rawLocal) {
+              const list: Playlist[] = JSON.parse(rawLocal);
+              const updated = list.map((p) => {
+                if (p.id !== playlistId) return p;
+                const copy = { ...p };
+                delete copy.expDate;
+                return copy;
+              });
+              localStorage.setItem('achour_local_playlists', JSON.stringify(updated));
+            }
+          } catch (e) {}
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        const cur = expirySyncStateRef.current.get(playlistId);
+        if (cur) {
+          expirySyncStateRef.current.set(playlistId, { ...cur, inFlight: false });
+        }
+      });
+  }, [activePlaylistData?.id, activePlaylistData?.url, activePlaylistData?.expDate, currentView, settings.language]);
 
   // Auto-Initial Focus for TV Remote Navigation once Splash finishes
   useEffect(() => {

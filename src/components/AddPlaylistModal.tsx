@@ -374,6 +374,11 @@ export default function AddPlaylistModal({
               const raw = localStorage.getItem('achour_local_playlists');
               const list: Playlist[] = raw ? JSON.parse(raw) : [];
               localStorage.setItem('achour_local_playlists', JSON.stringify(list.map(it => it.id === canonicalId ? { ...it, expDate: liveExp } : it)));
+              window.dispatchEvent(
+                new CustomEvent('achour_playlists_updated', {
+                  detail: { playlistId: canonicalId, expDate: liveExp }
+                })
+              );
             } catch {}
           }
         } catch {}
