@@ -65,17 +65,39 @@ jobs:
             printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > android/app/release.keystore
           fi
 
+      - name: Cache Gradle packages and wrapper
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/gradle/wrapper/gradle-wrapper.properties', '**/*.gradle*', '**/gradle.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
       - name: Make gradlew executable
         run: chmod +x android/gradlew
 
-      - name: Build Debug & Release APKs
+      - name: Build Debug & Release APKs (with Retry/Backoff)
         working-directory: android
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          ./gradlew assembleDebug assembleRelease --no-daemon
+          attempt=1
+          max_attempts=4
+          delay=15
+          until ./gradlew assembleDebug assembleRelease --no-daemon --max-workers=2; do
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "Gradle build failed after ${max_attempts} attempts."
+              exit 1
+            fi
+            echo "Gradle build failed (attempt ${attempt}/${max_attempts}). Retrying in ${delay}s..."
+            sleep "$delay"
+            attempt=$((attempt + 1))
+            delay=$((delay * 2))
+          done
 
       - name: Prepare APK outputs
         run: |
