@@ -1,11 +1,19 @@
 
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import { AppSettings } from '../types';
 import { APP_BACKGROUNDS } from '../utils/themeManager';
 import { isFireTVDevice } from '../utils/players';
 
-export default function AnimatedBackground({ settings }: { settings?: AppSettings | any }) {
+export default function AnimatedBackground({
+  settings,
+  onBackgroundReady,
+}: {
+  settings?: AppSettings | any;
+  onBackgroundReady?: () => void;
+}) {
   const isFireTV = useMemo(() => isFireTVDevice(), []);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const readyNotifiedRef = useRef(false);
   const customBg = settings?.customBackground;
   const customUrl =
     typeof customBg === 'string' && customBg.trim()
@@ -22,6 +30,35 @@ export default function AnimatedBackground({ settings }: { settings?: AppSetting
   }, [settings?.backgroundStyle]);
 
   const activeImageUrl = customUrl && !isCustomVideo ? customUrl : bgConfig?.imageUrl || null;
+
+  const notifyReady = React.useCallback(() => {
+    if (readyNotifiedRef.current) return;
+    readyNotifiedRef.current = true;
+    onBackgroundReady?.();
+  }, [onBackgroundReady]);
+
+  const isLocalImageAsset = Boolean(
+    !isCustomVideo &&
+    activeImageUrl &&
+    !/^https?:\/\//i.test(activeImageUrl)
+  );
+
+  useEffect(() => {
+    if (!onBackgroundReady || readyNotifiedRef.current) return;
+    // Never block startup on remote network images or custom videos; gradient backdrop renders cleanly immediately
+    if (!isLocalImageAsset) {
+      notifyReady();
+      return;
+    }
+    const el = imgRef.current;
+    if (el && el.complete) {
+      if (typeof el.decode === 'function') {
+        el.decode().catch(() => {}).finally(notifyReady);
+      } else {
+        notifyReady();
+      }
+    }
+  }, [isLocalImageAsset, activeImageUrl, onBackgroundReady, notifyReady]);
 
   // backgroundOpacity controls the dark dimming scrim overlay (0% = natural photo, 62% = balanced default, 100% = full dim)
   const dimmingOpacity =
@@ -47,11 +84,22 @@ export default function AnimatedBackground({ settings }: { settings?: AppSetting
       ) : (
         activeImageUrl && (
           <img
+            ref={imgRef}
             key={activeImageUrl}
             src={activeImageUrl}
             alt={bgConfig?.nameEn || 'Background'}
             loading={isFireTV ? 'eager' : undefined}
-            decoding={isFireTV ? 'sync' : 'async'}
+            decoding="async"
+            onLoad={(e) => {
+              if (!onBackgroundReady || readyNotifiedRef.current) return;
+              const img = e.currentTarget;
+              if (typeof img.decode === 'function') {
+                img.decode().catch(() => {}).finally(notifyReady);
+              } else {
+                notifyReady();
+              }
+            }}
+            onError={notifyReady}
             className={`absolute inset-0 w-full h-full object-cover ${isFireTV ? '' : 'transition-opacity duration-500'}`}
           />
         )

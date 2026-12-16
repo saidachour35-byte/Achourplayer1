@@ -40,6 +40,7 @@ interface DashboardProps {
   onUpdateSettings: React.Dispatch<React.SetStateAction<AppSettings>>;
   onTriggerSplash?: () => void;
   startupSplashComplete?: boolean;
+  onHomeRendered?: () => void;
 }
 
 type View = 'home' | 'live' | 'movies' | 'series' | 'sports' | 'settings' | 'add';
@@ -92,7 +93,7 @@ const ClockDisplay = React.memo(({ settings, isRtl }: { settings: AppSettings, i
 
 
 
-export default function Dashboard({ userId, settings, onUpdateSettings, onTriggerSplash, startupSplashComplete = true }: DashboardProps) {
+export default function Dashboard({ userId, settings, onUpdateSettings, onTriggerSplash, startupSplashComplete = true, onHomeRendered }: DashboardProps) {
   const [currentView, setCurrentView] = useState<View>('home');
   const [showAddModal, setShowAddModal] = useState(false);
   const [showExitModal, setShowExitModal] = useState(false);
@@ -304,6 +305,13 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
   }, [settings.icon3DStyle]);
 
   const { t, isRtl } = useI18n(settings.language);
+
+  const homeRenderedReportedRef = useRef(false);
+  useEffect(() => {
+    if (homeRenderedReportedRef.current) return;
+    homeRenderedReportedRef.current = true;
+    onHomeRendered?.();
+  }, [onHomeRendered]);
 
   useEffect(() => {
     if (!startupSplashComplete || startupAutoOpenCheckedRef.current) return;
@@ -615,7 +623,7 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
   // Background fetch/sync of live subscription expiration if missing or invalid
   const expirySyncStateRef = useRef<Map<string, { lastAttemptAt: number; inFlight: boolean; attempts: number }>>(new Map());
   useEffect(() => {
-    if (!activePlaylistData) return;
+    if (!startupSplashComplete || !activePlaylistData) return;
     const hasValidExisting =
       activePlaylistData.expDate !== undefined &&
       activePlaylistData.expDate !== null &&
@@ -680,7 +688,7 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
           expirySyncStateRef.current.set(playlistId, { ...cur, inFlight: false });
         }
       });
-  }, [activePlaylistData?.id, activePlaylistData?.url, activePlaylistData?.expDate, currentView, settings.language]);
+  }, [startupSplashComplete, activePlaylistData?.id, activePlaylistData?.url, activePlaylistData?.expDate, currentView, settings.language]);
 
   // Auto-Initial Focus for TV Remote Navigation once Splash finishes
   useEffect(() => {

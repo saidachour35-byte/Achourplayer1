@@ -170,7 +170,47 @@
         .pre-splash-logo-inner { width: 144px; height: 144px; }
         .pre-splash-title { font-size: 30px; line-height: 36px; }
       }
+      html.achour-tv-launch .pre-splash-glow,
+      html.achour-tv-launch .pre-splash-title,
+      html.achour-tv-launch .pre-splash-ring {
+        display: none !important;
+        animation: none !important;
+      }
+      html.achour-tv-launch .pre-splash-ring svg {
+        animation: none !important;
+      }
+      html.achour-tv-launch .pre-splash-logo-frame {
+        margin-bottom: 0 !important;
+        padding: 0 !important;
+        border-radius: 22px !important;
+        background: transparent !important;
+        box-shadow: none !important;
+      }
+      html.achour-tv-launch .pre-splash-logo-inner {
+        width: 144px !important;
+        height: 144px !important;
+        border-radius: 22px !important;
+        background: transparent !important;
+      }
     </style>
+    <script>
+      (function () {
+        try {
+          var w = window;
+          var nav = navigator || {};
+          var ua = nav.userAgent || '';
+          var isNativeTv = Boolean(w.AchourNative && w.AchourNative.isTvDevice && w.AchourNative.isTvDevice());
+          var isTvUa = /AFT[A-Z0-9]*|Fire\s?TV|Amazon|Silk\/|Android\s?TV|GoogleTV|MIBOX|BRAVIA|SHIELD|SmartTV|Tizen|Web0S|CrKey/i.test(ua);
+          var hasCoarse = Boolean(w.matchMedia && w.matchMedia('(pointer: coarse)').matches);
+          var capPlat = w.Capacitor && (w.Capacitor.getPlatform ? w.Capacitor.getPlatform() : w.Capacitor.platform);
+          var isNative = Boolean((w.Capacitor && w.Capacitor.isNativePlatform && w.Capacitor.isNativePlatform()) || (capPlat && capPlat !== 'web') || w.AchourNative || w.Android);
+          var isLargeNonTouchNative = isNative && Math.max(w.innerWidth || 0, w.innerHeight || 0) >= 960 && !hasCoarse;
+          if (isNativeTv || isTvUa || isLargeNonTouchNative) {
+            document.documentElement.classList.add('achour-tv-launch');
+          }
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body style="margin: 0; padding: 0;">
     <div id="root" style="min-height: 100vh; width: 100%;">

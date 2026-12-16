@@ -7096,10 +7096,10 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
                     </button>
                   </div>
 
-                  {/* 2. Fixed Sticky Poster + Info (Compact single strip on Series so Seasons & Episodes move up cleanly) */}
-                  <div className={`${hasSeasonsSection ? 'py-1.5 gap-2.5' : 'py-2 gap-3 sm:gap-4'} flex flex-row items-start shrink-0 ${isRtl ? 'flex-row-reverse' : ''}`}>
+                  {/* 2. Fixed Sticky Poster + Info (Compact single strip on Series; bounded scrollable column on Movies so footer stays pinned) */}
+                  <div className={`${hasSeasonsSection ? 'py-1.5 gap-2.5 shrink-0 items-start' : 'py-2 gap-3 sm:gap-4 flex-[0_1_auto] min-h-0 overflow-hidden items-stretch'} flex flex-row ${isRtl ? 'flex-row-reverse' : ''}`}>
                     {/* Fixed Poster */}
-                    <div className={`${hasSeasonsSection ? 'w-11 sm:w-14' : 'w-16 sm:w-22 md:w-24'} aspect-[2/3] rounded-xl overflow-hidden border border-gold/30 shrink-0 bg-white/[0.04]`}>
+                    <div className={`${hasSeasonsSection ? 'w-11 sm:w-14' : 'w-16 sm:w-22 md:w-24 max-h-full'} aspect-[2/3] rounded-xl overflow-hidden border border-gold/30 shrink-0 self-start bg-white/[0.04]`}>
                       <img 
                         src={mediaDetailInfo?.info?.cover_big || mediaDetailInfo?.info?.movie_image || movieDetailsModal.stream_icon || movieDetailsModal.cover || movieDetailsModal.logo} 
                         referrerPolicy="no-referrer"
@@ -7112,9 +7112,9 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
                     </div>
 
                     {/* Fixed Details & Story Column */}
-                    <div className="flex-1 flex flex-col gap-1 min-w-0">
+                    <div className={`flex-1 flex flex-col min-w-0 ${hasSeasonsSection ? 'gap-1' : 'gap-1.5 min-h-0 max-h-full overflow-y-auto no-scrollbar touch-pan-y overscroll-contain'}`}>
                       {(resolvedRating || resolvedRelease || resolvedGenre || resolvedDuration) && (
-                        <div className="flex items-center flex-wrap gap-1 text-[10px] sm:text-[11px] font-normal font-sans tabular-nums">
+                        <div className="flex items-center flex-wrap gap-1 text-[10px] sm:text-[11px] font-normal font-sans tabular-nums shrink-0">
                           {resolvedRating && (
                             <span className="px-1.5 py-0.5 rounded-md achour-glossy-surface border border-gold/30 font-medium">
                               <span className="achour-glossy-text">★ {resolvedRating}</span>
@@ -7138,7 +7138,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
                         </div>
                       )}
 
-                      <div>
+                      <div className="shrink-0">
                         {!hasSeasonsSection && (
                           <h3 className="text-[11px] sm:text-xs font-semibold uppercase tracking-widest mb-0.5 achour-glossy-text">
                             {isRtl ? 'قصة العمل' : 'Synopsis & Plot'}
@@ -7150,14 +7150,14 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
                             <span>{isRtl ? 'جاري تحميل التفاصيل...' : 'Loading details...'}</span>
                           </div>
                         ) : (
-                          <p className={`text-[11px] sm:text-xs text-zinc-200 leading-snug font-normal ${hasSeasonsSection ? 'line-clamp-1 sm:line-clamp-2' : 'max-h-32 overflow-y-auto no-scrollbar'}`}>
+                          <p className={`text-[11px] sm:text-xs text-zinc-200 leading-snug font-normal overflow-y-auto no-scrollbar touch-pan-y overscroll-contain pr-1 ${hasSeasonsSection ? 'max-h-10 sm:max-h-12' : 'max-h-32 sm:max-h-36'}`}>
                             {resolvedPlot || (isRtl ? 'لا تتوفر قصة لهذا العمل في بيانات الاشتراك.' : 'No synopsis provided by the playlist.')}
                           </p>
                         )}
                       </div>
 
                       {!hasSeasonsSection && (resolvedCast || resolvedDirector) && (
-                        <div className="space-y-0.5 text-xs">
+                        <div className="space-y-0.5 text-xs shrink-0">
                           {resolvedCast && (
                             <p className="line-clamp-2 text-zinc-300 font-normal">
                               <span className="font-semibold uppercase tracking-wider achour-glossy-text">
@@ -7184,7 +7184,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
                         mediaDetailInfo?.info?.audio ||
                         mediaDetailInfo?.info?.audio_streams
                       ) && (
-                        <div className="p-2 rounded-xl bg-white/[0.05] border border-white/10 flex flex-col gap-1.5">
+                        <div className="p-2 rounded-xl bg-white/[0.05] border border-white/10 flex flex-col gap-1.5 shrink-0">
                           {Boolean((mediaDetailInfo?.info?.subtitles && (Array.isArray(mediaDetailInfo.info.subtitles) ? mediaDetailInfo.info.subtitles.length > 0 : Object.keys(mediaDetailInfo.info.subtitles).length > 0)) || (mediaDetailInfo?.movie_data?.subtitles && mediaDetailInfo.movie_data.subtitles.length > 0)) && (
                             <div className="flex items-center gap-1.5 flex-wrap">
                               <span className="text-[10px] sm:text-xs text-emerald-400 font-bold flex items-center gap-1 shrink-0">
@@ -7422,7 +7422,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
 
                 {/* 4. Sticky Action Buttons Footer (Movies only — omitted on Series to maximize Seasons & Episodes area) */}
                 {mediaType !== 'series' && (
-                <div className="pt-2.5 mt-1 border-t border-white/10 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+                <div className="pt-2.5 mt-1 border-t border-white/10 flex flex-wrap items-center justify-between gap-2.5 shrink-0 relative z-10">
                   {mediaType === 'movie' && hasMovieResume && movieProgress ? (
                     <div className="flex flex-wrap items-center gap-2">
                       <button

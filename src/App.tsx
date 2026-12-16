@@ -87,11 +87,18 @@ import { App as CapacitorApp } from '@capacitor/app';
 import { StatusBar } from '@capacitor/status-bar';
 import XtreamDebugOverlay from './components/XtreamDebugOverlay';
 
+const TV_LAUNCH_LOGO_DATA_URI =
+  'data:image/jpeg;base64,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';
+
 export default function App() {
+  const isTvStartup = React.useMemo(() => isTVDevice() || isFireTVDevice(), []);
   const [userId, setUserId] = useState<string>(() => getPublicId());
-  const [showSplash, setShowSplash] = useState(true);
+  const [showSplash, setShowSplash] = useState<boolean>(() => !(isTVDevice() || isFireTVDevice()));
   const [splashIsPreview, setSplashIsPreview] = useState(false);
   const [splashFirstPainted, setSplashFirstPainted] = useState(false);
+  const [tvDashboardRendered, setTvDashboardRendered] = useState<boolean>(() => !(isTVDevice() || isFireTVDevice()));
+  const [tvBackgroundReady, setTvBackgroundReady] = useState<boolean>(() => !(isTVDevice() || isFireTVDevice()));
+  const [tvHomeReady, setTvHomeReady] = useState<boolean>(() => !(isTVDevice() || isFireTVDevice()));
   const [isRestricted, setIsRestricted] = useState(false);
   const [tvPreviewMode, setTvPreviewMode] = useState<boolean>(() => {
     if (typeof window === 'undefined' || isNativeCapacitorApp()) return false;
@@ -272,6 +279,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (isTvStartup) return;
     const isFireTV = isFireTVDevice();
     if (!showSplash) {
       try {
@@ -290,15 +298,47 @@ export default function App() {
       clearTimeout(mountFallbackTimer);
       clearTimeout(splashTimer);
     };
-  }, [showSplash]);
+  }, [showSplash, isTvStartup]);
 
   useEffect(() => {
-    if (splashFirstPainted && isFireTVDevice()) {
+    if (!isTvStartup || tvHomeReady) return;
+    if (!tvDashboardRendered || !tvBackgroundReady) return;
+
+    let cancelled = false;
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        if (cancelled) return;
+        setTvHomeReady(true);
+        try {
+          (window as any).AchourNative?.clearLaunchBackground?.();
+        } catch {}
+      });
+    });
+
+    return () => {
+      cancelled = true;
+      if (raf1) cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+    };
+  }, [isTvStartup, tvHomeReady, tvDashboardRendered, tvBackgroundReady]);
+
+  const handleTvBackgroundReady = React.useCallback(() => {
+    setTvBackgroundReady(true);
+  }, []);
+
+  const handleTvDashboardRendered = React.useCallback(() => {
+    setTvDashboardRendered(true);
+  }, []);
+
+  useEffect(() => {
+    if (!isTvStartup && splashFirstPainted && isFireTVDevice()) {
       try {
         (window as any).AchourNative?.clearLaunchBackground?.();
       } catch {}
     }
-  }, [splashFirstPainted]);
+  }, [splashFirstPainted, isTvStartup]);
 
   const prevPlaylistIdRef = useRef<string | undefined>(settings.activePlaylistId);
   const settingsSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -544,7 +584,7 @@ export default function App() {
       APP_BACKGROUNDS[0];
     return found?.imageUrl || null;
   }, [settings.backgroundStyle, settings.customBackground]);
-  const homeStageReady = !showSplash || splashFirstPainted;
+  const homeStageReady = isTvStartup || !showSplash || splashFirstPainted;
 
   return (
     <div
@@ -557,13 +597,16 @@ export default function App() {
     >
       {homeStageReady && (
         <div className="achour-animated-bg fixed inset-0 pointer-events-none z-0">
-          <AnimatedBackground settings={settings} />
+          <AnimatedBackground
+            settings={settings}
+            onBackgroundReady={isTvStartup ? handleTvBackgroundReady : undefined}
+          />
         </div>
       )}
 
       <XtreamDebugOverlay />
 
-      {showSplash && (
+      {!isTvStartup && showSplash && (
         <SplashScreen
           onFirstPainted={() => setSplashFirstPainted(true)}
           onComplete={() => {
@@ -576,6 +619,22 @@ export default function App() {
           backgroundImageUrl={activeBgImageUrl}
           isPreview={splashIsPreview}
         />
+      )}
+
+      {isTvStartup && !tvHomeReady && (
+        <div
+          aria-hidden="true"
+          className="fixed inset-0 z-[9999] bg-[#020205] flex items-center justify-center select-none pointer-events-auto"
+        >
+          <div className="w-[144px] h-[144px] rounded-[22px] overflow-hidden flex items-center justify-center">
+            <img
+              src={TV_LAUNCH_LOGO_DATA_URI}
+              alt="Achour Player"
+              decoding="sync"
+              className="w-full h-full object-cover block"
+            />
+          </div>
+        </div>
       )}
 
       <AnimatePresence>
@@ -635,10 +694,12 @@ export default function App() {
               settings={settings} 
               onUpdateSettings={setSettings} 
               onTriggerSplash={() => {
+                if (isTvStartup) return;
                 setSplashIsPreview(true);
                 setShowSplash(true);
               }}
-              startupSplashComplete={!showSplash}
+              startupSplashComplete={isTvStartup ? tvHomeReady : !showSplash}
+              onHomeRendered={isTvStartup ? handleTvDashboardRendered : undefined}
             />
           )}
         </div>

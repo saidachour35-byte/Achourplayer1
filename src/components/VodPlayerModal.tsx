@@ -34,6 +34,7 @@ import { useI18n } from '../utils/i18n';
 import { formatAppTime } from '../utils/timeFormat';
 import { formatLanguageLabel } from '../utils/mediaTracks';
 import { getPlatformUrl, isNativeApp, isMobileDevice, isTVDevice } from '../utils/platform';
+import { isFireTVDevice } from '../utils/players';
 import { createUnifiedHlsConfig, resolveUnifiedStreamUrls, buildUnifiedNativeHeaders } from '../utils/hlsConfig';
 import {
   cleanVodEntityId,
@@ -369,6 +370,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
   const completedStreamKeyRef = useRef<string>('');
   const pendingSeekSecRef = useRef<number>(0);
   const shouldAutoPlayRef = useRef<boolean>(true);
+  const pendingResumeAfterSeekRef = useRef<boolean>(false);
   const waitingForPromptRef = useRef<boolean>(false);
   const livePlaybackPosRef = useRef<number>(0);
   const livePlaybackDurRef = useRef<number>(0);
@@ -426,6 +428,8 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
 
   // Playback States
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
+  const isPlayingRef = useRef<boolean>(isPlaying);
+  isPlayingRef.current = isPlaying;
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [duration, setDuration] = useState<number>(0);
   const [buffered, setBuffered] = useState<number>(0);
@@ -854,6 +858,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
     livePlaybackPosRef.current = 0;
     livePlaybackDurRef.current = 0;
     pendingSeekSecRef.current = 0;
+    pendingResumeAfterSeekRef.current = false;
     waitingForPromptRef.current = false;
     shouldAutoPlayRef.current = true;
 
@@ -1060,18 +1065,22 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
           }
 
           if (!isLive) {
-            if (Number.isFinite(pos) && pos >= 0) {
-              livePlaybackPosRef.current = pos;
-            }
-            if (Number.isFinite(dur) && dur > 0) {
-              livePlaybackDurRef.current = dur;
-            }
             if (nowTs > seekLockUntilRef.current) {
+              if (Number.isFinite(pos) && pos >= 0) {
+                livePlaybackPosRef.current = pos;
+              }
+              if (Number.isFinite(dur) && dur > 0) {
+                livePlaybackDurRef.current = dur;
+              }
               if (!isNaN(pos)) setCurrentTime(pos);
               if (!isNaN(dur) && dur > 0) setDuration(dur);
             }
             if (!waitingForPromptRef.current) {
-              setIsPlaying(nativePlaying);
+              if (nowTs <= seekLockUntilRef.current) {
+                setIsPlaying(shouldAutoPlayRef.current);
+              } else {
+                setIsPlaying(nativePlaying);
+              }
             }
 
             if (
@@ -1642,13 +1651,39 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
       }
     };
 
+    const handlePlayEvent = () => {
+      if (!waitingForPromptRef.current) {
+        shouldAutoPlayRef.current = true;
+        setIsPlaying(true);
+      }
+    };
+
     const handlePause = () => {
       if (!isLive && !waitingForPromptRef.current) {
         flushCurrentProgress(true);
       }
     };
 
+    const handleSeeked = () => {
+      if (pendingResumeAfterSeekRef.current) {
+        const shouldResume = shouldAutoPlayRef.current && !waitingForPromptRef.current && !video.ended;
+        pendingResumeAfterSeekRef.current = false;
+        if (shouldResume) {
+          if (video.paused) {
+            video.play().then(() => setIsPlaying(true)).catch(() => {});
+          } else {
+            setIsPlaying(true);
+          }
+        } else if (!video.paused) {
+          video.pause();
+          setIsPlaying(false);
+        }
+      }
+    };
+
     const handleEnded = () => {
+      shouldAutoPlayRef.current = false;
+      pendingResumeAfterSeekRef.current = false;
       setIsPlaying(false);
       if (!isLive && progressTargetRef.current) {
         const t = progressTargetRef.current;
@@ -1685,6 +1720,15 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
     const handleCanPlay = () => {
       updateResolutionMeta();
       applyPendingSeek();
+      if (
+        pendingResumeAfterSeekRef.current &&
+        shouldAutoPlayRef.current &&
+        !waitingForPromptRef.current &&
+        !video.ended &&
+        video.paused
+      ) {
+        video.play().then(() => setIsPlaying(true)).catch(() => {});
+      }
     };
 
     const handleVideoError = () => {
@@ -1701,7 +1745,9 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
     video.addEventListener('loadeddata', updateResolutionMeta);
     video.addEventListener('canplay', handleCanPlay);
     video.addEventListener('timeupdate', handleTimeUpdate);
+    video.addEventListener('play', handlePlayEvent);
     video.addEventListener('pause', handlePause);
+    video.addEventListener('seeked', handleSeeked);
     video.addEventListener('ended', handleEnded);
     video.addEventListener('playing', handlePlaying);
     video.addEventListener('error', handleVideoError);
@@ -1712,7 +1758,9 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
       video.removeEventListener('loadeddata', updateResolutionMeta);
       video.removeEventListener('canplay', handleCanPlay);
       video.removeEventListener('timeupdate', handleTimeUpdate);
+      video.removeEventListener('play', handlePlayEvent);
       video.removeEventListener('pause', handlePause);
+      video.removeEventListener('seeked', handleSeeked);
       video.removeEventListener('ended', handleEnded);
       video.removeEventListener('playing', handlePlaying);
       video.removeEventListener('error', handleVideoError);
@@ -1751,6 +1799,8 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
         if (prev === null || prev <= 1) {
           clearInterval(interval);
           const native = typeof window !== 'undefined' ? (window as any).AchourNative : null;
+          shouldAutoPlayRef.current = false;
+          pendingResumeAfterSeekRef.current = false;
           if (isNativeApp() && native) {
             try { native.pause(); } catch (e) {}
             setIsPlaying(false);
@@ -1849,7 +1899,11 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
     }
 
     if (isNative && native) {
-      if (isPlaying) {
+      const nativePlayingNow = typeof native.isPlaying === 'function' ? Boolean(native.isPlaying()) : false;
+      const currentlyPlaying = isPlayingRef.current || nativePlayingNow;
+      if (currentlyPlaying) {
+        shouldAutoPlayRef.current = false;
+        pendingResumeAfterSeekRef.current = false;
         flushCurrentProgress(true);
         native.pause();
         setIsPlaying(false);
@@ -1866,7 +1920,10 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
     const video = videoRef.current;
     if (!video) return;
 
-    if (isPlaying) {
+    const currentlyPlaying = isPlayingRef.current || !video.paused;
+    if (currentlyPlaying) {
+      shouldAutoPlayRef.current = false;
+      pendingResumeAfterSeekRef.current = false;
       flushCurrentProgress(true);
       video.pause();
       setIsPlaying(false);
@@ -1893,12 +1950,22 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
   };
 
   const handleSeekChange = (newTime: number) => {
-    seekLockUntilRef.current = Date.now() + 1000;
+    seekLockUntilRef.current = Date.now() + 1050;
     livePlaybackPosRef.current = newTime;
     const native = typeof window !== 'undefined' ? (window as any).AchourNative : null;
     const isNative = isNativeApp() && !!native;
     if (isNative && native) {
+      const nativePlayingNow = typeof native.isPlaying === 'function' ? Boolean(native.isPlaying()) : false;
+      const wasPlaying = (isPlayingRef.current && shouldAutoPlayRef.current) || nativePlayingNow;
+      shouldAutoPlayRef.current = wasPlaying;
+      pendingResumeAfterSeekRef.current = wasPlaying;
       native.seekTo(Math.round(newTime * 1000));
+      if (wasPlaying) {
+        try { if (typeof native.play === 'function') native.play(); } catch (e) {}
+        setIsPlaying(true);
+      } else {
+        setIsPlaying(false);
+      }
       setCurrentTime(newTime);
       if (!isLive && !waitingForPromptRef.current && newTime >= 4) {
         flushCurrentProgress(false, newTime, duration);
@@ -1908,7 +1975,22 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
     }
     const video = videoRef.current;
     if (!video) return;
+    const wasPlaying = Boolean(
+      !video.ended && (!video.paused || (isPlayingRef.current && shouldAutoPlayRef.current))
+    );
+    shouldAutoPlayRef.current = wasPlaying;
+    pendingResumeAfterSeekRef.current = wasPlaying;
     video.currentTime = newTime;
+    if (wasPlaying) {
+      setIsPlaying(true);
+      if (video.paused) {
+        video.play().catch(() => {});
+      }
+    } else {
+      pendingResumeAfterSeekRef.current = false;
+      if (!video.paused) video.pause();
+      setIsPlaying(false);
+    }
     setCurrentTime(newTime);
     if (!isLive && !waitingForPromptRef.current && newTime >= 4) {
       flushCurrentProgress(false, newTime, video.duration || duration);
@@ -1919,8 +2001,13 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
   const handleSkipTime = (seconds: number) => {
     const native = typeof window !== 'undefined' ? (window as any).AchourNative : null;
     const isNative = isNativeApp() && !!native;
-    const curPos = isNative && native ? currentTime : (videoRef.current ? videoRef.current.currentTime : currentTime);
-    const maxDur = duration || (videoRef.current ? videoRef.current.duration : 0) || 0;
+    const isWithinSeekLock = Date.now() <= seekLockUntilRef.current;
+    const curPos = isWithinSeekLock
+      ? livePlaybackPosRef.current
+      : isNative && native
+      ? (livePlaybackPosRef.current || currentTime)
+      : (videoRef.current ? videoRef.current.currentTime : currentTime);
+    const maxDur = duration || (videoRef.current ? videoRef.current.duration : 0) || livePlaybackDurRef.current || 0;
     const target = Math.max(0, Math.min(maxDur > 0 ? maxDur : curPos + Math.abs(seconds) + 3600, curPos + seconds));
 
     seekLockUntilRef.current = Date.now() + 1050;
@@ -1928,15 +2015,37 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
     setCurrentTime(target);
 
     if (isNative && native) {
+      const nativePlayingNow = typeof native.isPlaying === 'function' ? Boolean(native.isPlaying()) : false;
+      const wasPlaying = (isPlayingRef.current && shouldAutoPlayRef.current) || nativePlayingNow;
+      shouldAutoPlayRef.current = wasPlaying;
+      pendingResumeAfterSeekRef.current = wasPlaying;
       try {
         native.seekTo(Math.round(target * 1000));
+        if (wasPlaying && typeof native.play === 'function') {
+          native.play();
+        }
       } catch (e) {}
+      setIsPlaying(wasPlaying);
     } else if (videoRef.current) {
-      const wasPlaying = isPlaying || !videoRef.current.paused;
+      const video = videoRef.current;
+      const wasPlaying = Boolean(
+        !video.ended && (!video.paused || (isPlayingRef.current && shouldAutoPlayRef.current))
+      );
+      shouldAutoPlayRef.current = wasPlaying;
+      pendingResumeAfterSeekRef.current = wasPlaying;
       try {
-        videoRef.current.currentTime = target;
-        if (wasPlaying && videoRef.current.paused) {
-          videoRef.current.play().catch(() => {});
+        video.currentTime = target;
+        if (wasPlaying) {
+          setIsPlaying(true);
+          if (video.paused) {
+            video.play().catch(() => {});
+          }
+        } else {
+          pendingResumeAfterSeekRef.current = false;
+          if (!video.paused) {
+            video.pause();
+          }
+          setIsPlaying(false);
         }
       } catch (e) {}
     }
@@ -2680,7 +2789,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
     if (isPreview) return;
 
     const rawTarget = e.target as HTMLElement | null;
-    if (rawTarget?.closest('button, input, [role="button"], .vod-popup-container, .vod-drawer-container')) {
+    if (rawTarget?.closest('button, input, [role="button"], .vod-popup-container, .vod-drawer-container, .achour-glass-bar')) {
       return;
     }
 
@@ -2692,6 +2801,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
       (navigator.maxTouchPoints > 0 ||
         'ontouchstart' in window ||
         Boolean(window.matchMedia?.('(pointer: coarse)')?.matches));
+    const isTvDeviceFlag = isTVDevice() || isFireTVDevice() || isTvSim;
     const isPhoneOrTouchPreview = !isTVDevice() && !isTvSim && (isMobileDevice() || hasTouch || !isNativeApp());
 
     if (isLive && isPhoneOrTouchPreview) {
@@ -2729,6 +2839,27 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
           handlePrevChannel();
         }
       }, 320);
+    } else if (
+      !isLive &&
+      !isTvDeviceFlag &&
+      (isMobileDevice() || hasTouch) &&
+      activePopup === 'none' &&
+      !showResumePrompt &&
+      !showAutoNextPrompt
+    ) {
+      const hostEl = containerRef.current || e.currentTarget;
+      const rect = hostEl && hostEl.isConnected ? hostEl.getBoundingClientRect() : null;
+      const width = rect && rect.width > 0 ? rect.width : window.innerWidth;
+      const clickX = rect ? e.clientX - rect.left : e.clientX;
+      const xRatio = width > 0 ? clickX / width : 0.5;
+
+      if (xRatio > 0.58) {
+        handleSkipTime(seekStepSeconds);
+      } else if (xRatio < 0.42) {
+        handleSkipTime(-seekStepSeconds);
+      } else {
+        togglePlayPause();
+      }
     } else {
       togglePlayPause();
     }
