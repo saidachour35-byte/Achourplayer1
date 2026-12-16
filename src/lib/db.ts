@@ -210,12 +210,28 @@ export const hydrateCompactChannel = (
   return obj;
 };
 
+const withDbTimeout = async <T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> => {
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timerId = setTimeout(() => {
+          reject(new Error(`IndexedDB operation timed out (${label}, ${timeoutMs}ms)`));
+        }, timeoutMs);
+      })
+    ]);
+  } finally {
+    if (timerId !== null) clearTimeout(timerId);
+  }
+};
+
 let cachedDbPromise: Promise<IDBPDatabase<any>> | null = null;
 
 export const initDB = async (): Promise<IDBPDatabase<any>> => {
   if (cachedDbPromise) {
     try {
-      return await cachedDbPromise;
+      return await withDbTimeout(cachedDbPromise, 10_000, 'initDB_cached');
     } catch {
       cachedDbPromise = null;
     }
@@ -307,7 +323,12 @@ export const initDB = async (): Promise<IDBPDatabase<any>> => {
   })();
 
   cachedDbPromise = openPromise;
-  return openPromise;
+  try {
+    return await withDbTimeout(openPromise, 12_000, 'initDB_open');
+  } catch (err) {
+    cachedDbPromise = null;
+    throw err;
+  }
 };
 
 export const saveXtreamPlaylistConfig = async (
@@ -353,13 +374,14 @@ export interface ExtractionStatusRecord {
   savedOffsetByType?: Partial<Record<'live' | 'movie' | 'series', number>>;
   bucketSeq?: number;
   m3uSavedEntries?: number;
+  stalkerResume?: any;
   updatedAt?: number;
 }
 
 export const getPlaylistExtractionStatus = async (playlistId: string): Promise<ExtractionStatusRecord | null> => {
   try {
     const db = await initDB();
-    return (await db.get('metadata', `extraction_${playlistId}`)) || null;
+    return (await withDbTimeout(db.get('metadata', `extraction_${playlistId}`), 5000, 'getStatus')) || null;
   } catch (e) {
     return null;
   }
@@ -368,15 +390,24 @@ export const getPlaylistExtractionStatus = async (playlistId: string): Promise<E
 export const setPlaylistExtractionStatus = async (playlistId: string, status: Partial<ExtractionStatusRecord>) => {
   try {
     const db = await initDB();
-    const existing = await db.get('metadata', `extraction_${playlistId}`);
-    await db.put('metadata', {
-      ...(existing || {}),
-      ...status,
-      id: `extraction_${playlistId}`,
-      updatedAt: Date.now()
-    });
+    await withDbTimeout(
+      (async () => {
+        const tx = db.transaction('metadata', 'readwrite');
+        const store = tx.objectStore('metadata');
+        const existing = await store.get(`extraction_${playlistId}`);
+        store.put({
+          ...(existing || {}),
+          ...status,
+          id: `extraction_${playlistId}`,
+          updatedAt: Date.now()
+        });
+        await tx.done;
+      })(),
+      6000,
+      'setStatus'
+    );
   } catch (e) {
-    console.error('Error saving extraction status:', e);
+    console.warn('Error saving extraction status:', e);
   }
 };
 
@@ -436,7 +467,7 @@ export const saveCategoryBucketsBatch = async (
     }
   }
 
-  await tx.done;
+  await withDbTimeout(tx.done, 15_000, 'saveCategoryBucketsBatch');
   invalidatePlaylistQueryCache(playlistId, type);
   return writtenItems;
 };

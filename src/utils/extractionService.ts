@@ -27,6 +27,8 @@ import {
   fetchStalkerVodAndSeriesCatalog,
   StalkerCatalogResumeState,
   StalkerPageCheckpointEvent,
+  StalkerLiveCatalogTelemetry,
+  StalkerWatchdogDiagnostic,
   StalkerExtractionPerfReport,
   getStalkerExtractionPerfReportData,
   saveStalkerExtractionPerfReport,
@@ -51,11 +53,97 @@ export {
 };
 export type { ParsedM3UEntry, StreamingBatchResult };
 
+export interface ExtractionSectionMetrics {
+  startedAt: number | null;
+  endedAt: number | null;
+  durationMs: number;
+  completed: boolean;
+  count: number;
+  ratePerMin: number;
+  completedPages?: number;
+  remainingPages?: number;
+  failedPages?: number;
+  retryingPages?: number;
+  totalKnownPages?: number;
+}
+
+export type ExtractionWatchdogAlert = StalkerWatchdogDiagnostic;
+
+export interface ExtractionTelemetrySnapshot {
+  runId: string;
+  totalStartedAt: number;
+  totalEndedAt: number | null;
+  totalDurationMs: number;
+  sections: {
+    live: ExtractionSectionMetrics;
+    movie: ExtractionSectionMetrics;
+    series: ExtractionSectionMetrics;
+  };
+  watchdog?: ExtractionWatchdogAlert | null;
+}
+
+export interface ExtractionRunReport {
+  runId: string;
+  playlistId: string;
+  playlistName: string;
+  playlistType: 'm3u' | 'xtream' | 'stalker';
+  status: 'completed' | 'incomplete' | 'error';
+  generatedAt: string;
+  totalStartedAt: number;
+  totalEndedAt: number;
+  totalDurationMs: number;
+  sections: {
+    live: ExtractionSectionMetrics;
+    movie: ExtractionSectionMetrics;
+    series: ExtractionSectionMetrics;
+  };
+  failedMoviesCategories?: number;
+  failedSeriesCategories?: number;
+  incompleteReason?: string | null;
+  watchdog?: ExtractionWatchdogAlert | null;
+}
+
+const LAST_EXTRACTION_REPORT_KEY = 'achour_last_extraction_report';
+const EXTRACTION_REPORT_HISTORY_KEY = 'achour_extraction_reports_history';
+
+export function getLastExtractionReport(): ExtractionRunReport | null {
+  try {
+    const raw = localStorage.getItem(LAST_EXTRACTION_REPORT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as ExtractionRunReport) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function getExtractionReportHistory(): ExtractionRunReport[] {
+  try {
+    const raw = localStorage.getItem(EXTRACTION_REPORT_HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as ExtractionRunReport[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveExtractionRunReport(report: ExtractionRunReport): void {
+  try {
+    localStorage.setItem(LAST_EXTRACTION_REPORT_KEY, JSON.stringify(report));
+    const history = getExtractionReportHistory().filter((r) => r && r.runId !== report.runId);
+    const updated = [report, ...history].slice(0, 20);
+    localStorage.setItem(EXTRACTION_REPORT_HISTORY_KEY, JSON.stringify(updated));
+  } catch {}
+}
+
 export interface ExtractionProgress {
   playlistId?: string;
+  runId?: string;
   stage: 'idle' | 'downloading' | 'parsing' | 'categorizing' | 'saving' | 'verifying' | 'paused' | 'completed' | 'error';
   percent: number;
   message: string;
+  silent?: boolean;
   counts?: {
     live: number;
     movie: number;
@@ -66,6 +154,8 @@ export interface ExtractionProgress {
   movieReady?: boolean;
   seriesReady?: boolean;
   categoriesReady?: boolean;
+  telemetry?: ExtractionTelemetrySnapshot;
+  finalReport?: ExtractionRunReport;
 }
 
 export type ProgressCallback = (progress: ExtractionProgress) => void;
@@ -219,7 +309,12 @@ export class ExtractionService {
     } catch {}
   }
 
-  static async extract(playlist: Playlist, onProgress?: ProgressCallback, force = false): Promise<boolean> {
+  static async extract(
+    playlist: Playlist,
+    onProgress?: ProgressCallback,
+    force = false,
+    options?: { silent?: boolean; retryFailedPagesOnly?: boolean }
+  ): Promise<boolean> {
     const playlistId = playlist.id;
     this.suppressedPauseIds.delete(playlistId);
 
@@ -235,7 +330,7 @@ export class ExtractionService {
       }
     }
 
-    const runPromise = this.executeExtraction(playlist, force);
+    const runPromise = this.executeExtraction(playlist, force, options);
     this.activeExtractions.set(playlistId, runPromise);
 
     try {
@@ -248,12 +343,31 @@ export class ExtractionService {
     }
   }
 
-  private static async executeExtraction(playlist: Playlist, force: boolean): Promise<boolean> {
+  /**
+   * Silently retries only pending/failed pages in the background on reopen without wiping saved data
+   * or blocking the user with the full-screen extraction modal.
+   */
+  static async resumeFailedInBackground(playlist: Playlist, onProgress?: ProgressCallback): Promise<boolean> {
+    return this.extract(playlist, onProgress, false, {
+      silent: true,
+      retryFailedPagesOnly: true
+    });
+  }
+
+  private static async executeExtraction(
+    playlist: Playlist,
+    force: boolean,
+    options?: { silent?: boolean; retryFailedPagesOnly?: boolean }
+  ): Promise<boolean> {
     const playlistId = playlist.id;
+    const isSilent = Boolean(options?.silent);
+    const runId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
     const controller = new AbortController();
     this.abortControllers.set(playlistId, controller);
 
-    const existingStatus = !force ? await getPlaylistExtractionStatus(playlistId) : null;
+    const existingStatus = !force || playlist.type === 'stalker'
+      ? await getPlaylistExtractionStatus(playlistId)
+      : null;
     let lastPercent = existingStatus?.stage === 'paused' ? (existingStatus.percent || 5) : 5;
     let currentCounts = {
       live: existingStatus?.counts?.live || 0,
@@ -281,7 +395,8 @@ export class ExtractionService {
       if (typeof p.movieReady === 'boolean') resumeState.movieReady = p.movieReady;
       if (typeof p.seriesReady === 'boolean') resumeState.seriesReady = p.seriesReady;
       if (typeof p.categoriesReady === 'boolean') resumeState.categoriesReady = p.categoriesReady;
-      this.emitGlobalProgress(playlistId, p);
+      const withRun: ExtractionProgress = { ...p, runId: p.runId || runId };
+      this.emitGlobalProgress(playlistId, isSilent ? { ...withRun, silent: true } : withRun);
     };
 
     const updateResumeCheckpoint = (patch: Partial<ExtractionStatusRecord> & { stalkerResume?: any }) => {
@@ -315,7 +430,7 @@ export class ExtractionService {
         return true;
       }
 
-      if (force) {
+      if (force && playlist.type !== 'stalker') {
         await clearPlaylistData(playlistId);
         lastPercent = 5;
         currentCounts = { live: 0, movie: 0, series: 0 };
@@ -405,7 +520,9 @@ export class ExtractionService {
           controller.signal,
           force,
           existingStatus,
-          updateResumeCheckpoint
+          updateResumeCheckpoint,
+          Boolean(options?.retryFailedPagesOnly),
+          runId
         );
       }
 
@@ -446,9 +563,31 @@ export class ExtractionService {
         return false;
       }
 
+      const hasPartialSaved =
+        Boolean(resumeState.liveReady) ||
+        Boolean(resumeState.movieReady) ||
+        Boolean(resumeState.seriesReady) ||
+        Boolean(resumeState.stalkerResume) ||
+        currentCounts.live + currentCounts.movie + currentCounts.series > 0;
+      await setPlaylistExtractionStatus(playlistId, {
+        stage: hasPartialSaved ? 'paused' : 'error',
+        percent: hasPartialSaved ? lastPercent : 0,
+        message: `فشل الاستخراج: ${error?.message || 'خطأ غير معروف'}`,
+        counts: currentCounts,
+        completedTypes: resumeState.completedTypes,
+        liveReady: resumeState.liveReady,
+        movieReady: resumeState.movieReady,
+        seriesReady: resumeState.seriesReady,
+        categoriesReady: resumeState.categoriesReady,
+        completedCategories: resumeState.completedCategories,
+        savedOffsetByType: resumeState.savedOffsetByType,
+        bucketSeq: resumeState.bucketSeq,
+        m3uSavedEntries: resumeState.m3uSavedEntries ?? (currentCounts.live + currentCounts.movie + currentCounts.series),
+        ...(resumeState.stalkerResume ? { stalkerResume: resumeState.stalkerResume } : {})
+      });
       emitProgress({
-        stage: 'error',
-        percent: 0,
+        stage: hasPartialSaved ? 'paused' : 'error',
+        percent: hasPartialSaved ? lastPercent : 0,
         message: `فشل الاستخراج: ${error?.message || 'خطأ غير معروف'}`,
         counts: currentCounts,
         completedTypes: resumeState.completedTypes,
@@ -1359,27 +1498,129 @@ export class ExtractionService {
     signal?: AbortSignal,
     force = false,
     existingStatus: ExtractionStatusRecord | null = null,
-    onCheckpoint?: (patch: Partial<ExtractionStatusRecord> & { stalkerResume?: any }) => void
+    onCheckpoint?: (patch: Partial<ExtractionStatusRecord> & { stalkerResume?: any }) => void,
+    retryFailedPagesOnly = false,
+    runIdArg?: string
   ): Promise<boolean> {
     const playlistId = playlist.id;
     const portalUrl = playlist.url || playlist.portal || '';
     const macAddress = playlist.macAddress || '';
+    const runId = runIdArg || `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 
     if (force) {
       clearStalkerListCache(portalUrl, macAddress);
     }
 
-    const isResuming = !force && Boolean(existingStatus) && existingStatus!.stage !== 'completed';
+    const isResuming = Boolean(existingStatus) && existingStatus!.stage !== 'completed';
+    const preserveExistingSavedData = Boolean(existingStatus) && (isResuming || force);
     const counts = {
-      live: isResuming ? (existingStatus?.counts?.live || 0) : 0,
-      movie: isResuming ? (existingStatus?.counts?.movie || 0) : 0,
-      series: isResuming ? (existingStatus?.counts?.series || 0) : 0
+      live: preserveExistingSavedData ? (existingStatus?.counts?.live || 0) : 0,
+      movie: preserveExistingSavedData ? (existingStatus?.counts?.movie || 0) : 0,
+      series: preserveExistingSavedData ? (existingStatus?.counts?.series || 0) : 0
     };
     const completedTypes: Array<'live' | 'movie' | 'series'> = isResuming && existingStatus?.completedTypes
       ? [...existingStatus.completedTypes]
       : [];
+    const bucketSeqRef = { current: existingStatus?.bucketSeq || Math.floor((Date.now() % 1_000_000) * 100) };
+    let persistedResumeRef: any = (preserveExistingSavedData ? (existingStatus as any)?.stalkerResume : null) || undefined;
+
+    const totalStartedAt = Date.now();
+    let totalEndedAt: number | null = null;
+    const initialSectionCounts = {
+      live: counts.live,
+      movie: counts.movie,
+      series: counts.series
+    };
+    const sectionStats: {
+      live: ExtractionSectionMetrics;
+      movie: ExtractionSectionMetrics;
+      series: ExtractionSectionMetrics;
+    } = {
+      live: {
+        startedAt: null,
+        endedAt: null,
+        durationMs: 0,
+        completed: false,
+        count: counts.live,
+        ratePerMin: 0
+      },
+      movie: {
+        startedAt: null,
+        endedAt: null,
+        durationMs: 0,
+        completed: false,
+        count: counts.movie,
+        ratePerMin: 0,
+        completedPages: 0,
+        remainingPages: 0,
+        failedPages: 0,
+        retryingPages: 0,
+        totalKnownPages: 0
+      },
+      series: {
+        startedAt: null,
+        endedAt: null,
+        durationMs: 0,
+        completed: false,
+        count: counts.series,
+        ratePerMin: 0,
+        completedPages: 0,
+        remainingPages: 0,
+        failedPages: 0,
+        retryingPages: 0,
+        totalKnownPages: 0
+      }
+    };
+    let latestWatchdogAlert: ExtractionWatchdogAlert | null = null;
+    let finalReportEmitted = false;
+
+    const computeDurationMs = (startedAt: number | null, endedAt: number | null, now: number): number => {
+      if (startedAt === null) return 0;
+      return Math.max(1, (endedAt !== null ? endedAt : now) - startedAt);
+    };
+
+    const computeRealRatePerMin = (key: 'live' | 'movie' | 'series', durationMs: number): number => {
+      const totalCount = counts[key];
+      const deltaCount = totalCount - initialSectionCounts[key];
+      const effectiveItems = initialSectionCounts[key] > 0 && deltaCount > 0 ? deltaCount : totalCount;
+      if (effectiveItems <= 0 || durationMs <= 0) return 0;
+      const denomMs = Math.max(durationMs, 1000);
+      return Math.round((effectiveItems * 60000) / denomMs);
+    };
+
+    const buildTelemetrySnapshot = (now = Date.now()): ExtractionTelemetrySnapshot => {
+      const liveDur = computeDurationMs(sectionStats.live.startedAt, sectionStats.live.endedAt, now);
+      const movieDur = computeDurationMs(sectionStats.movie.startedAt, sectionStats.movie.endedAt, now);
+      const seriesDur = computeDurationMs(sectionStats.series.startedAt, sectionStats.series.endedAt, now);
+
+      sectionStats.live.count = counts.live;
+      sectionStats.live.durationMs = liveDur;
+      sectionStats.live.ratePerMin = computeRealRatePerMin('live', liveDur);
+
+      sectionStats.movie.count = counts.movie;
+      sectionStats.movie.durationMs = movieDur;
+      sectionStats.movie.ratePerMin = computeRealRatePerMin('movie', movieDur);
+
+      sectionStats.series.count = counts.series;
+      sectionStats.series.durationMs = seriesDur;
+      sectionStats.series.ratePerMin = computeRealRatePerMin('series', seriesDur);
+
+      return {
+        runId,
+        totalStartedAt,
+        totalEndedAt,
+        totalDurationMs: Math.max(1, (totalEndedAt !== null ? totalEndedAt : now) - totalStartedAt),
+        sections: {
+          live: { ...sectionStats.live },
+          movie: { ...sectionStats.movie },
+          series: { ...sectionStats.series }
+        },
+        watchdog: latestWatchdogAlert ? { ...latestWatchdogAlert } : null
+      };
+    };
 
     let latestStalkerProgress: ExtractionProgress = {
+      runId,
       stage: 'downloading',
       percent: isResuming ? Math.max(8, existingStatus?.percent || 8) : 8,
       message: isResuming ? 'جاري استئناف الاتصال ببوابة Stalker...' : 'جاري الاتصال ببوابة Stalker والمصادقة...',
@@ -1388,13 +1629,76 @@ export class ExtractionService {
       liveReady: isResuming ? Boolean(existingStatus?.liveReady) : false,
       movieReady: isResuming ? Boolean(existingStatus?.movieReady) : false,
       seriesReady: isResuming ? Boolean(existingStatus?.seriesReady) : false,
-      categoriesReady: isResuming ? Boolean(existingStatus?.categoriesReady) : false
+      categoriesReady: isResuming ? Boolean(existingStatus?.categoriesReady) : false,
+      telemetry: buildTelemetrySnapshot()
     };
 
     const emitStalkerProgress = (p: ExtractionProgress) => {
-      latestStalkerProgress = p;
-      onProgress(p);
+      const enriched: ExtractionProgress = {
+        ...p,
+        runId,
+        telemetry: p.telemetry || buildTelemetrySnapshot()
+      };
+      latestStalkerProgress = enriched;
+      onProgress(enriched);
     };
+
+    const buildAndPublishReport = (
+      status: ExtractionRunReport['status'],
+      extras?: { failedMoviesCategories?: number; failedSeriesCategories?: number; incompleteReason?: string | null }
+    ): ExtractionRunReport => {
+      const now = Date.now();
+      totalEndedAt = now;
+      if (sectionStats.live.startedAt !== null && sectionStats.live.endedAt === null) {
+        sectionStats.live.endedAt = now;
+      }
+      if (sectionStats.movie.startedAt !== null && sectionStats.movie.endedAt === null) {
+        sectionStats.movie.endedAt = now;
+      }
+      if (sectionStats.series.startedAt !== null && sectionStats.series.endedAt === null) {
+        sectionStats.series.endedAt = now;
+      }
+      const snap = buildTelemetrySnapshot(now);
+      const report: ExtractionRunReport = {
+        runId,
+        playlistId,
+        playlistName: playlist.name || 'Stalker',
+        playlistType: 'stalker',
+        status,
+        generatedAt: new Date(now).toISOString(),
+        totalStartedAt,
+        totalEndedAt: now,
+        totalDurationMs: snap.totalDurationMs,
+        sections: snap.sections,
+        failedMoviesCategories: extras?.failedMoviesCategories || 0,
+        failedSeriesCategories: extras?.failedSeriesCategories || 0,
+        incompleteReason: extras?.incompleteReason || null,
+        watchdog: latestWatchdogAlert
+      };
+      if (!finalReportEmitted) {
+        finalReportEmitted = true;
+        saveExtractionRunReport(report);
+        try {
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('achour_extraction_report', { detail: report }));
+          }
+        } catch {}
+      }
+      return report;
+    };
+
+    // React-independent 1s background ticker so elapsed timers stay accurate even while modal is hidden
+    const telemetryTicker = setInterval(() => {
+      if (signal?.aborted) return;
+      if (latestStalkerProgress.stage === 'completed' || latestStalkerProgress.stage === 'paused' || latestStalkerProgress.stage === 'error') {
+        return;
+      }
+      emitStalkerProgress({
+        ...latestStalkerProgress,
+        counts: { ...counts },
+        completedTypes: [...completedTypes]
+      });
+    }, 1000);
 
     const unsubscribePause = onStalkerBackgroundPauseChange((paused) => {
       if (signal?.aborted) return;
@@ -1610,24 +1914,23 @@ export class ExtractionService {
       let liveCatsRaw: any[] = [];
       let vodCatsRaw: any[] = [];
       let seriesCatsRaw: any[] = [];
-      let reusedSavedCategories = false;
       const catsT0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
-      if (isResuming && existingStatus?.categoriesReady) {
-        const [savedLiveCats, savedVodCats, savedSeriesCats] = await Promise.all([
-          getCategoriesByPlaylistAndType(playlistId, 'live'),
-          getCategoriesByPlaylistAndType(playlistId, 'movie'),
-          getCategoriesByPlaylistAndType(playlistId, 'series')
-        ]);
-        if (savedLiveCats.length > 0 || savedVodCats.length > 0 || savedSeriesCats.length > 0) {
-          liveCatsRaw = savedLiveCats;
-          vodCatsRaw = savedVodCats;
-          seriesCatsRaw = savedSeriesCats;
-          reusedSavedCategories = true;
-        }
-      }
+      const [savedLiveCats, savedVodCats, savedSeriesCats] = await Promise.all([
+        getCategoriesByPlaylistAndType(playlistId, 'live'),
+        getCategoriesByPlaylistAndType(playlistId, 'movie'),
+        getCategoriesByPlaylistAndType(playlistId, 'series')
+      ]);
+      liveCatsRaw = savedLiveCats;
+      vodCatsRaw = savedVodCats;
+      seriesCatsRaw = savedSeriesCats;
 
-      if (!reusedSavedCategories) {
+      const needLiveCats = liveCatsRaw.length === 0;
+      const needVodCats = vodCatsRaw.length === 0;
+      const needSeriesCats = seriesCatsRaw.length === 0;
+      const reusedSavedCategories = !needLiveCats || !needVodCats || !needSeriesCats;
+
+      if (needLiveCats || needVodCats || needSeriesCats) {
         emitStalkerProgress({
           stage: 'categorizing',
           percent: 16,
@@ -1636,17 +1939,16 @@ export class ExtractionService {
           completedTypes: [...completedTypes]
         });
 
-        [liveCatsRaw, vodCatsRaw, seriesCatsRaw] = await Promise.all([
-          fetchStalkerLiveCategories(portalUrl, macAddress, auth.token, signal).catch(() => []),
-          fetchStalkerVodCategories(portalUrl, macAddress, auth.token, signal).catch(() => []),
-          fetchStalkerSeriesCategories(portalUrl, macAddress, auth.token, signal).catch(() => [])
+        const [fetchedLiveCats, fetchedVodCats, fetchedSeriesCats] = await Promise.all([
+          needLiveCats ? fetchStalkerLiveCategories(portalUrl, macAddress, auth.token, signal).catch(() => []) : Promise.resolve(liveCatsRaw),
+          needVodCats ? fetchStalkerVodCategories(portalUrl, macAddress, auth.token, signal).catch(() => []) : Promise.resolve(vodCatsRaw),
+          needSeriesCats ? fetchStalkerSeriesCategories(portalUrl, macAddress, auth.token, signal).catch(() => []) : Promise.resolve(seriesCatsRaw)
         ]);
 
         if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
-        await clearPlaylistData(playlistId);
-
-        if (liveCatsRaw.length > 0) {
+        if (needLiveCats && fetchedLiveCats.length > 0) {
+          liveCatsRaw = fetchedLiveCats;
           await saveCategories(
             liveCatsRaw.map((c, idx) => ({ ...c, orderIndex: idx })),
             'live',
@@ -1654,7 +1956,8 @@ export class ExtractionService {
             { signal }
           );
         }
-        if (vodCatsRaw.length > 0) {
+        if (needVodCats && fetchedVodCats.length > 0) {
+          vodCatsRaw = fetchedVodCats;
           await saveCategories(
             vodCatsRaw.map((c, idx) => ({ ...c, orderIndex: idx })),
             'movie',
@@ -1662,7 +1965,8 @@ export class ExtractionService {
             { signal }
           );
         }
-        if (seriesCatsRaw.length > 0) {
+        if (needSeriesCats && fetchedSeriesCats.length > 0) {
+          seriesCatsRaw = fetchedSeriesCats;
           await saveCategories(
             seriesCatsRaw.map((c, idx) => ({ ...c, orderIndex: idx })),
             'series',
@@ -1675,18 +1979,26 @@ export class ExtractionService {
 
       this.emitTypeReady(playlistId, 'categories', liveCatsRaw.length + vodCatsRaw.length + seriesCatsRaw.length);
 
-      const bucketSeqRef = { current: existingStatus?.bucketSeq || Math.floor((Date.now() % 1_000_000) * 100) };
       let lastProgressAt = 0;
 
-      // 1. Live TV channels (preserved untouched; skipped only when resuming after Live already finished)
+      // 1. Live TV channels (extraction requests/pagination/saving left untouched; independent timer/rate/count tracked cleanly)
       const liveT0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      const existingLiveSaved = isResuming && existingStatus?.liveReady
+      const existingLiveSaved = preserveExistingSavedData
         ? await getChannelsByPlaylistAndType(playlistId, 'live')
         : [];
-      const skipLiveExtraction = isResuming && Boolean(existingStatus?.liveReady) && existingLiveSaved.length > 0;
+      const seenLiveIds = new Set<string>();
+      for (const ch of existingLiveSaved) {
+        const sid = String(ch.stream_id || ch.id || '');
+        if (sid) seenLiveIds.add(sid);
+      }
+      const skipLiveExtraction = preserveExistingSavedData && Boolean(existingStatus?.liveReady) && existingLiveSaved.length > 0;
+      sectionStats.live.startedAt = Date.now();
+      initialSectionCounts.live = existingLiveSaved.length;
 
       if (skipLiveExtraction) {
         counts.live = existingLiveSaved.length;
+        sectionStats.live.endedAt = sectionStats.live.startedAt;
+        sectionStats.live.completed = true;
         if (!completedTypes.includes('live')) completedTypes.push('live');
         this.emitTypeReady(playlistId, 'live', counts.live);
       } else {
@@ -1699,7 +2011,7 @@ export class ExtractionService {
           completedTypes: [...completedTypes]
         });
 
-        let liveOrderOffset = 0;
+        let liveOrderOffset = existingLiveSaved.length;
         const liveCatsKnown = new Set(liveCatsRaw.map(c => c.category_id));
         const missingLiveCats: Array<{ category_id: string; category_name: string; type: 'live'; orderIndex: number }> = [];
         let liveBuffer: any[] = [];
@@ -1713,13 +2025,16 @@ export class ExtractionService {
           liveOrderOffset += toWrite.length;
         };
 
-        const liveItems = await fetchAllStalkerLiveChannels(
+        await fetchAllStalkerLiveChannels(
           portalUrl,
           macAddress,
           auth.token,
           liveCatsRaw,
-          async (batch, totalSoFar) => {
+          async (batch, _totalSoFar) => {
             for (const ch of batch) {
+              const sid = String(ch.stream_id || '');
+              if (sid && seenLiveIds.has(sid)) continue;
+              if (sid) seenLiveIds.add(sid);
               if (ch.category_id && !liveCatsKnown.has(ch.category_id)) {
                 liveCatsKnown.add(ch.category_id);
                 missingLiveCats.push({
@@ -1729,16 +2044,16 @@ export class ExtractionService {
                   orderIndex: liveCatsRaw.length + missingLiveCats.length
                 });
               }
+              liveBuffer.push(ch);
             }
-            liveBuffer.push(...batch);
             await flushLiveBuffer(false);
-            counts.live = totalSoFar;
+            counts.live = seenLiveIds.size;
             const now = Date.now();
-            if (now - lastProgressAt >= 250 || totalSoFar === batch.length) {
+            if (now - lastProgressAt >= 250 || counts.live === batch.length) {
               lastProgressAt = now;
               emitStalkerProgress({
                 stage: 'saving',
-                percent: Math.min(48, 25 + Math.round(Math.min(1, totalSoFar / 2000) * 20)),
+                percent: Math.min(48, 25 + Math.round(Math.min(1, counts.live / 2000) * 20)),
                 message: `تم استخراج ${counts.live} قناة بث مباشر...`,
                 counts: { ...counts },
                 categoriesReady: true,
@@ -1754,7 +2069,9 @@ export class ExtractionService {
         if (missingLiveCats.length > 0) {
           await saveCategories(missingLiveCats, 'live', playlistId, { signal });
         }
-        counts.live = liveItems.length;
+        counts.live = seenLiveIds.size;
+        sectionStats.live.endedAt = Date.now();
+        sectionStats.live.completed = true;
         if (!completedTypes.includes('live')) completedTypes.push('live');
         await setPlaylistExtractionStatus(playlistId, {
           stage: 'saving',
@@ -1775,22 +2092,39 @@ export class ExtractionService {
           bucketSeq: bucketSeqRef.current
         });
         this.emitTypeReady(playlistId, 'live', counts.live);
+        emitStalkerProgress({
+          stage: 'saving',
+          percent: 50,
+          message: `اكتمل البث المباشر (${counts.live} قناة)`,
+          counts: { ...counts },
+          liveReady: true,
+          categoriesReady: true,
+          completedTypes: [...completedTypes]
+        });
       }
       liveMs = Math.max(0, (typeof performance !== 'undefined' ? performance.now() : Date.now()) - liveT0);
       vodSeriesStartDelayMs = Math.max(0, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - extractStartPerf));
 
       // 2 & 3. Unified Shared Queue + Worker Pool + Single Consumer DB Persistence for Movies & Series
-      const skipVodAlreadyReady = isResuming && Boolean(existingStatus?.movieReady);
-      const skipSeriesAlreadyReady = isResuming && Boolean(existingStatus?.seriesReady);
-      if (skipVodAlreadyReady) vodTotalElapsedMs = Math.round(vodSeriesStartDelayMs);
-      if (skipSeriesAlreadyReady) seriesTotalElapsedMs = Math.round(vodSeriesStartDelayMs);
+      const skipVodAlreadyReady = preserveExistingSavedData && Boolean(existingStatus?.movieReady);
+      const skipSeriesAlreadyReady = preserveExistingSavedData && Boolean(existingStatus?.seriesReady);
+      if (skipVodAlreadyReady) {
+        sectionStats.movie.startedAt = Date.now();
+        sectionStats.movie.endedAt = sectionStats.movie.startedAt;
+        sectionStats.movie.completed = true;
+        vodTotalElapsedMs = Math.round(vodSeriesStartDelayMs);
+      }
+      if (skipSeriesAlreadyReady) {
+        sectionStats.series.startedAt = Date.now();
+        sectionStats.series.endedAt = sectionStats.series.startedAt;
+        sectionStats.series.completed = true;
+        seriesTotalElapsedMs = Math.round(vodSeriesStartDelayMs);
+      }
 
-      const [savedMoviesList, savedSeriesList] = reusedSavedCategories
-        ? await Promise.all([
-            getChannelsByPlaylistAndType(playlistId, 'movie'),
-            getChannelsByPlaylistAndType(playlistId, 'series')
-          ])
-        : [[], []];
+      const [savedMoviesList, savedSeriesList] = await Promise.all([
+        getChannelsByPlaylistAndType(playlistId, 'movie'),
+        getChannelsByPlaylistAndType(playlistId, 'series')
+      ]);
 
       const seenMovieIds = new Set<string>();
       const savedMovieCountByCat: Record<string, number> = {};
@@ -1812,39 +2146,70 @@ export class ExtractionService {
 
       if (savedMoviesList.length > 0) counts.movie = savedMoviesList.length;
       if (savedSeriesList.length > 0) counts.series = savedSeriesList.length;
+      initialSectionCounts.movie = savedMoviesList.length;
+      initialSectionCounts.series = savedSeriesList.length;
 
-      const storedStalkerResume = (isResuming ? (existingStatus as any)?.stalkerResume : null) || {};
+      const storedStalkerResume = (preserveExistingSavedData ? (existingStatus as any)?.stalkerResume : null) || {};
       const persistedResume: any = {
         vod: {
           completed: skipVodAlreadyReady || Boolean(storedStalkerResume?.vod?.completed),
           wildcardCompleted: Boolean(storedStalkerResume?.vod?.wildcardCompleted),
           useGenreParam: Boolean(storedStalkerResume?.vod?.useGenreParam),
-          categories: storedStalkerResume?.vod?.categories ? { ...storedStalkerResume.vod.categories } : {}
+          totalReported: storedStalkerResume?.vod?.totalReported,
+          perPage: storedStalkerResume?.vod?.perPage,
+          expectedPages: storedStalkerResume?.vod?.expectedPages,
+          pageOffset: storedStalkerResume?.vod?.pageOffset,
+          firstPageSignature: storedStalkerResume?.vod?.firstPageSignature,
+          categories: storedStalkerResume?.vod?.categories ? { ...storedStalkerResume.vod.categories } : {},
+          completedPages: Array.isArray(storedStalkerResume?.vod?.completedPages) ? [...storedStalkerResume.vod.completedPages] : [],
+          failedPages: Array.isArray(storedStalkerResume?.vod?.failedPages) ? [...storedStalkerResume.vod.failedPages] : []
         },
         series: {
           completed: skipSeriesAlreadyReady || Boolean(storedStalkerResume?.series?.completed),
           wildcardCompleted: Boolean(storedStalkerResume?.series?.wildcardCompleted),
           useGenreParam: Boolean(storedStalkerResume?.series?.useGenreParam),
-          categories: storedStalkerResume?.series?.categories ? { ...storedStalkerResume.series.categories } : {}
+          totalReported: storedStalkerResume?.series?.totalReported,
+          perPage: storedStalkerResume?.series?.perPage,
+          expectedPages: storedStalkerResume?.series?.expectedPages,
+          pageOffset: storedStalkerResume?.series?.pageOffset,
+          firstPageSignature: storedStalkerResume?.series?.firstPageSignature,
+          categories: storedStalkerResume?.series?.categories ? { ...storedStalkerResume.series.categories } : {},
+          completedPages: Array.isArray(storedStalkerResume?.series?.completedPages) ? [...storedStalkerResume.series.completedPages] : [],
+          failedPages: Array.isArray(storedStalkerResume?.series?.failedPages) ? [...storedStalkerResume.series.failedPages] : []
         }
       };
+      persistedResumeRef = persistedResume;
 
       const runtimeResumeState: StalkerCatalogResumeState = {
         vod: {
           completed: persistedResume.vod.completed,
           wildcardCompleted: persistedResume.vod.wildcardCompleted,
           useGenreParam: persistedResume.vod.useGenreParam,
+          totalReported: persistedResume.vod.totalReported,
+          perPage: persistedResume.vod.perPage,
+          expectedPages: persistedResume.vod.expectedPages,
+          pageOffset: persistedResume.vod.pageOffset,
+          firstPageSignature: persistedResume.vod.firstPageSignature,
           seenIds: seenMovieIds,
           savedCountByCategory: savedMovieCountByCat,
-          categories: persistedResume.vod.categories
+          categories: persistedResume.vod.categories,
+          completedPages: new Set<number>(persistedResume.vod.completedPages),
+          failedPages: new Set<number>(persistedResume.vod.failedPages)
         },
         series: {
           completed: persistedResume.series.completed,
           wildcardCompleted: persistedResume.series.wildcardCompleted,
           useGenreParam: persistedResume.series.useGenreParam,
+          totalReported: persistedResume.series.totalReported,
+          perPage: persistedResume.series.perPage,
+          expectedPages: persistedResume.series.expectedPages,
+          pageOffset: persistedResume.series.pageOffset,
+          firstPageSignature: persistedResume.series.firstPageSignature,
           seenIds: seenSeriesIds,
           savedCountByCategory: savedSeriesCountByCat,
-          categories: persistedResume.series.categories
+          categories: persistedResume.series.categories,
+          completedPages: new Set<number>(persistedResume.series.completedPages),
+          failedPages: new Set<number>(persistedResume.series.failedPages)
         }
       };
 
@@ -1865,10 +2230,12 @@ export class ExtractionService {
       const FIRST_FLUSH_THRESHOLD = 150;
       const BULK_FLUSH_THRESHOLD = 2000;
 
-      // Single Consumer DB write queue: strictly sequential IndexedDB commits for Movies, Series, and checkpoints
+      // Single Consumer DB write queue: strictly sequential IndexedDB commits for Movies, Series, and post-commit checkpoints
       let dbWriteChain: Promise<void> = Promise.resolve();
       let dbPendingWrites = 0;
       let lastCheckpointPersistAt = 0;
+      let pendingVodCheckpoints: Array<{ categoryId: string; page: number }> = [];
+      let pendingSerCheckpoints: Array<{ categoryId: string; page: number }> = [];
 
       const completedPageSets = {
         vod: new Map<string, Set<number>>(),
@@ -1899,19 +2266,61 @@ export class ExtractionService {
         }
       };
 
+      const commitCheckpointPages = (secKey: 'vod' | 'series', entries: Array<{ categoryId: string; page: number }>) => {
+        if (entries.length === 0) return;
+        const sec = persistedResume[secKey];
+        for (const { categoryId, page } of entries) {
+          if (categoryId === '*') {
+            if (!sec.completedPages.includes(page)) sec.completedPages.push(page);
+            sec.failedPages = sec.failedPages.filter((p: number) => p !== page);
+          } else {
+            let prevCat = sec.categories[categoryId];
+            if (!prevCat) {
+              prevCat = { completedPages: [], failedPages: [] };
+              sec.categories[categoryId] = prevCat;
+            }
+            let pageSet = completedPageSets[secKey].get(categoryId);
+            if (!pageSet) {
+              pageSet = new Set<number>(prevCat.completedPages || []);
+              completedPageSets[secKey].set(categoryId, pageSet);
+            }
+            if (!pageSet.has(page)) {
+              pageSet.add(page);
+              dirtyCompletedCategories[secKey].add(categoryId);
+            }
+            if (Array.isArray(prevCat.failedPages)) {
+              prevCat.failedPages = prevCat.failedPages.filter((p: number) => p !== page);
+            }
+          }
+        }
+      };
+
       const enqueueDbFlush = (forceFlush = false): Promise<void> => {
         const movieThresh = movieEmittedInitial ? BULK_FLUSH_THRESHOLD : FIRST_FLUSH_THRESHOLD;
         const seriesThresh = seriesEmittedInitial ? BULK_FLUSH_THRESHOLD : FIRST_FLUSH_THRESHOLD;
         const flushMovies = movieBuffer.length > 0 && (forceFlush || movieBuffer.length >= movieThresh);
         const flushSeries = seriesBuffer.length > 0 && (forceFlush || seriesBuffer.length >= seriesThresh);
-        if (!flushMovies && !flushSeries) return dbWriteChain;
+        if (!flushMovies && !flushSeries) {
+          if (forceFlush) {
+            if (pendingVodCheckpoints.length > 0 && movieBuffer.length === 0 && dbPendingWrites === 0) {
+              commitCheckpointPages('vod', pendingVodCheckpoints.splice(0));
+            }
+            if (pendingSerCheckpoints.length > 0 && seriesBuffer.length === 0 && dbPendingWrites === 0) {
+              commitCheckpointPages('series', pendingSerCheckpoints.splice(0));
+            }
+            return dbWriteChain;
+          }
+          return Promise.resolve();
+        }
 
         const mSlice = flushMovies ? movieBuffer : [];
+        const mCpSlice = flushMovies ? pendingVodCheckpoints.splice(0) : [];
         if (flushMovies) {
           movieBuffer = [];
           movieEmittedInitial = true;
         }
         const sSlice = flushSeries ? seriesBuffer : [];
+        const sCpSlice = flushSeries ? pendingSerCheckpoints.splice(0) : [];
         if (flushSeries) {
           seriesBuffer = [];
           seriesEmittedInitial = true;
@@ -1924,20 +2333,28 @@ export class ExtractionService {
 
         const dbWriteStartPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
         dbPendingWrites++;
-        dbWriteChain = dbWriteChain.then(async () => {
-          try {
-            if (signal?.aborted) return;
-            if (mSlice.length > 0) {
-              await saveChannels(mSlice, 'movie', playlistId, { signal, startOrderIndex: mStart, bucketSeqRef });
+        dbWriteChain = dbWriteChain
+          .catch(() => {})
+          .then(async () => {
+            try {
+              if (signal?.aborted) return;
+              if (mSlice.length > 0) {
+                await saveChannels(mSlice, 'movie', playlistId, { signal, startOrderIndex: mStart, bucketSeqRef });
+                commitCheckpointPages('vod', mCpSlice);
+              }
+              if (sSlice.length > 0) {
+                await saveChannels(sSlice, 'series', playlistId, { signal, startOrderIndex: sStart, bucketSeqRef });
+                commitCheckpointPages('series', sCpSlice);
+              }
+            } catch (dbErr: any) {
+              if (dbErr?.name !== 'AbortError' && !signal?.aborted) {
+                console.warn('[ExtractionService] Non-fatal IndexedDB batch write error:', dbErr?.message || dbErr);
+              }
+            } finally {
+              dbPendingWrites = Math.max(0, dbPendingWrites - 1);
+              dbPersistenceWaitMs += Math.max(0, (typeof performance !== 'undefined' ? performance.now() : Date.now()) - dbWriteStartPerf);
             }
-            if (sSlice.length > 0) {
-              await saveChannels(sSlice, 'series', playlistId, { signal, startOrderIndex: sStart, bucketSeqRef });
-            }
-          } finally {
-            dbPendingWrites = Math.max(0, dbPendingWrites - 1);
-            dbPersistenceWaitMs += Math.max(0, (typeof performance !== 'undefined' ? performance.now() : Date.now()) - dbWriteStartPerf);
-          }
-        });
+          });
 
         if (forceFlush || dbPendingWrites >= 8) {
           return dbWriteChain;
@@ -2022,14 +2439,54 @@ export class ExtractionService {
               includeSeries: !skipSeriesAlreadyReady,
               vodCategoryIds: movieCatsKnown,
               resumeState: runtimeResumeState,
-              globalConcurrencyLimit: 20,
-              categoryConcurrencyLimit: 8,
-              perCategoryPageConcurrencyLimit: 5,
+              retryFailedPagesOnly: retryFailedPagesOnly || (force && Boolean((existingStatus as any)?.stalkerResume)),
+              globalConcurrencyLimit: 16,
+              categoryConcurrencyLimit: 6,
+              perCategoryPageConcurrencyLimit: 4,
               signal,
+              getExternalBackpressureCount: () => dbPendingWrites,
+              onWatchdog: (diag) => {
+                latestWatchdogAlert = diag;
+                emitStalkerProgress({
+                  ...latestStalkerProgress,
+                  counts: { ...counts },
+                  completedTypes: [...completedTypes]
+                });
+              },
+              onTelemetry: (tel: StalkerLiveCatalogTelemetry) => {
+                if (tel.movie.startedAt !== null && sectionStats.movie.startedAt === null) {
+                  sectionStats.movie.startedAt = tel.movie.startedAt;
+                }
+                if (tel.movie.endedAt !== null && sectionStats.movie.endedAt === null && vodCompletedVerified) {
+                  sectionStats.movie.endedAt = tel.movie.endedAt;
+                }
+                sectionStats.movie.completedPages = tel.movie.completedPages;
+                sectionStats.movie.remainingPages = tel.movie.remainingPages;
+                sectionStats.movie.failedPages = tel.movie.failedPages;
+                sectionStats.movie.retryingPages = tel.movie.retryingPages;
+                sectionStats.movie.totalKnownPages = tel.movie.totalKnownPages;
+
+                if (tel.series.startedAt !== null && sectionStats.series.startedAt === null) {
+                  sectionStats.series.startedAt = tel.series.startedAt;
+                }
+                if (tel.series.endedAt !== null && sectionStats.series.endedAt === null && seriesCompletedVerified) {
+                  sectionStats.series.endedAt = tel.series.endedAt;
+                }
+                sectionStats.series.completedPages = tel.series.completedPages;
+                sectionStats.series.remainingPages = tel.series.remainingPages;
+                sectionStats.series.failedPages = tel.series.failedPages;
+                sectionStats.series.retryingPages = tel.series.retryingPages;
+                sectionStats.series.totalKnownPages = tel.series.totalKnownPages;
+
+                if (tel.watchdog) {
+                  latestWatchdogAlert = tel.watchdog;
+                }
+              },
               onVodBatch: async (moviesBatch, _hybridBatch, totalExpected) => {
                 if (totalExpected && totalExpected > movieExpectedTotal) {
                   movieExpectedTotal = totalExpected;
                 }
+                if (sectionStats.movie.startedAt === null) sectionStats.movie.startedAt = Date.now();
                 if (moviesBatch.length === 0) return;
                 for (const m of moviesBatch) {
                   seenMovieIds.add(m.stream_id);
@@ -2052,6 +2509,7 @@ export class ExtractionService {
                 if (totalExpected && totalExpected > seriesExpectedTotal) {
                   seriesExpectedTotal = totalExpected;
                 }
+                if (sectionStats.series.startedAt === null) sectionStats.series.startedAt = Date.now();
                 if (seriesBatch.length === 0) return;
                 for (const s of seriesBatch) {
                   seenSeriesIds.add(s.stream_id);
@@ -2074,14 +2532,23 @@ export class ExtractionService {
                 if (!completeness.isComplete) return;
                 if (section === 'movie' && !vodCompletedVerified) {
                   await enqueueDbFlush(true);
-                  await dbWriteChain;
+                  await dbWriteChain.catch(() => {});
+                  if (pendingVodCheckpoints.length > 0) {
+                    commitCheckpointPages('vod', pendingVodCheckpoints.splice(0));
+                  }
+                  syncResumePageArrays();
                   if (missingMovieCats.length > 0) {
                     const catsToSave = missingMovieCats.splice(0, missingMovieCats.length);
                     await saveCategories(catsToSave, 'movie', playlistId, { signal });
                   }
                   counts.movie = seenMovieIds.size;
                   vodCompletedVerified = true;
-                  vodTotalElapsedMs = Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - extractStartPerf));
+                  if (sectionStats.movie.startedAt === null) sectionStats.movie.startedAt = Date.now();
+                  sectionStats.movie.endedAt = Date.now();
+                  sectionStats.movie.completed = true;
+                  sectionStats.movie.remainingPages = 0;
+                  sectionStats.movie.retryingPages = 0;
+                  vodTotalElapsedMs = computeDurationMs(sectionStats.movie.startedAt, sectionStats.movie.endedAt, Date.now());
                   persistedResume.vod.completed = true;
                   if (!completedTypes.includes('movie')) completedTypes.push('movie');
                   onCheckpoint?.({
@@ -2112,14 +2579,23 @@ export class ExtractionService {
                   emitCatalogProgress(true, seriesCompletedVerified);
                 } else if (section === 'series' && !seriesCompletedVerified) {
                   await enqueueDbFlush(true);
-                  await dbWriteChain;
+                  await dbWriteChain.catch(() => {});
+                  if (pendingSerCheckpoints.length > 0) {
+                    commitCheckpointPages('series', pendingSerCheckpoints.splice(0));
+                  }
+                  syncResumePageArrays();
                   if (missingSeriesCats.length > 0) {
                     const catsToSave = missingSeriesCats.splice(0, missingSeriesCats.length);
                     await saveCategories(catsToSave, 'series', playlistId, { signal });
                   }
                   counts.series = seenSeriesIds.size;
                   seriesCompletedVerified = true;
-                  seriesTotalElapsedMs = Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - extractStartPerf));
+                  if (sectionStats.series.startedAt === null) sectionStats.series.startedAt = Date.now();
+                  sectionStats.series.endedAt = Date.now();
+                  sectionStats.series.completed = true;
+                  sectionStats.series.remainingPages = 0;
+                  sectionStats.series.retryingPages = 0;
+                  seriesTotalElapsedMs = computeDurationMs(sectionStats.series.startedAt, sectionStats.series.endedAt, Date.now());
                   persistedResume.series.completed = true;
                   if (!completedTypes.includes('series')) completedTypes.push('series');
                   onCheckpoint?.({
@@ -2159,34 +2635,65 @@ export class ExtractionService {
                 if (ev.useGenreParam && ev.categoryId === '*') {
                   sec.useGenreParam = true;
                 }
-                if (ev.categoryId && ev.categoryId !== '*') {
+                if (ev.categoryId === '*') {
+                  if (ev.totalReported !== undefined) sec.totalReported = ev.totalReported;
+                  if (ev.perPage !== undefined) sec.perPage = ev.perPage;
+                  if (ev.expectedPages !== undefined) sec.expectedPages = ev.expectedPages;
+                  if (ev.pageOffset !== undefined) sec.pageOffset = ev.pageOffset;
+                  if (ev.firstPageSignature !== undefined) sec.firstPageSignature = ev.firstPageSignature;
+                  if (typeof ev.page === 'number') {
+                    if (ev.pageFailed) {
+                      if (!sec.failedPages.includes(ev.page)) sec.failedPages.push(ev.page);
+                      sec.completedPages = sec.completedPages.filter((p: number) => p !== ev.page);
+                    } else if (ev.pageSaved) {
+                      const bufEmpty = secKey === 'vod' ? movieBuffer.length === 0 : seriesBuffer.length === 0;
+                      if (bufEmpty && dbPendingWrites === 0) {
+                        commitCheckpointPages(secKey, [{ categoryId: '*', page: ev.page }]);
+                      } else {
+                        (secKey === 'vod' ? pendingVodCheckpoints : pendingSerCheckpoints).push({ categoryId: '*', page: ev.page });
+                      }
+                    } else {
+                      commitCheckpointPages(secKey, [{ categoryId: '*', page: ev.page }]);
+                    }
+                  }
+                } else if (ev.categoryId) {
                   let prevCat = sec.categories[ev.categoryId];
                   if (!prevCat) {
-                    prevCat = { completedPages: [] };
+                    prevCat = { completedPages: [], failedPages: [] };
                     sec.categories[ev.categoryId] = prevCat;
                   }
                   if (typeof ev.page === 'number') {
-                    let pageSet = completedPageSets[secKey].get(ev.categoryId);
-                    if (!pageSet) {
-                      pageSet = new Set<number>(prevCat.completedPages || []);
-                      completedPageSets[secKey].set(ev.categoryId, pageSet);
-                    }
-                    if (!pageSet.has(ev.page)) {
-                      pageSet.add(ev.page);
-                      dirtyCompletedCategories[secKey].add(ev.categoryId);
+                    if (ev.pageFailed) {
+                      if (!prevCat.failedPages) prevCat.failedPages = [];
+                      if (!prevCat.failedPages.includes(ev.page)) prevCat.failedPages.push(ev.page);
+                      const pageSet = completedPageSets[secKey].get(ev.categoryId);
+                      if (pageSet?.delete(ev.page)) {
+                        dirtyCompletedCategories[secKey].add(ev.categoryId);
+                      }
+                    } else if (ev.pageSaved) {
+                      const bufEmpty = secKey === 'vod' ? movieBuffer.length === 0 : seriesBuffer.length === 0;
+                      if (bufEmpty && dbPendingWrites === 0) {
+                        commitCheckpointPages(secKey, [{ categoryId: ev.categoryId, page: ev.page }]);
+                      } else {
+                        (secKey === 'vod' ? pendingVodCheckpoints : pendingSerCheckpoints).push({ categoryId: ev.categoryId, page: ev.page });
+                      }
+                    } else {
+                      commitCheckpointPages(secKey, [{ categoryId: ev.categoryId, page: ev.page }]);
                     }
                   }
                   if (ev.totalReported !== undefined) prevCat.totalReported = ev.totalReported;
                   if (ev.perPage !== undefined) prevCat.perPage = ev.perPage;
                   if (ev.startPage !== undefined) prevCat.startPage = ev.startPage;
                   if (ev.expectedPages !== undefined) prevCat.expectedPages = ev.expectedPages;
+                  if (ev.pageOffset !== undefined) prevCat.pageOffset = ev.pageOffset;
+                  if (ev.firstPageSignature !== undefined) prevCat.firstPageSignature = ev.firstPageSignature;
                   if (ev.useGenreParam !== undefined) prevCat.useGenreParam = ev.useGenreParam;
                   if (ev.emptyConfirmed !== undefined) prevCat.emptyConfirmed = ev.emptyConfirmed;
                   if (ev.categoryCompleted !== undefined) prevCat.completed = ev.categoryCompleted;
                 }
 
                 const now = Date.now();
-                if ((now - lastCheckpointPersistAt >= 4000 || ev.wildcardCompleted) && !signal?.aborted) {
+                if ((now - lastCheckpointPersistAt >= 1500 || ev.wildcardCompleted || ev.pageFailed) && !signal?.aborted) {
                   lastCheckpointPersistAt = now;
                   syncResumePageArrays();
                   onCheckpoint?.({
@@ -2200,27 +2707,41 @@ export class ExtractionService {
                     bucketSeq: bucketSeqRef.current,
                     stalkerResume: persistedResume
                   });
-                  dbWriteChain = dbWriteChain.then(async () => {
-                    if (signal?.aborted) return;
-                    await setPlaylistExtractionStatus(playlistId, {
-                      stage: 'saving',
-                      percent: latestStalkerProgress.percent,
-                      message: latestStalkerProgress.message,
-                      counts: { ...counts },
-                      completedTypes: [...completedTypes],
-                      liveReady: true,
-                      movieReady: vodCompletedVerified,
-                      seriesReady: seriesCompletedVerified,
-                      categoriesReady: true,
-                      bucketSeq: bucketSeqRef.current,
-                      stalkerResume: persistedResume
-                    } as any);
-                  });
+                  dbWriteChain = dbWriteChain
+                    .catch(() => {})
+                    .then(async () => {
+                      if (signal?.aborted) return;
+                      try {
+                        await setPlaylistExtractionStatus(playlistId, {
+                          stage: 'saving',
+                          percent: latestStalkerProgress.percent,
+                          message: latestStalkerProgress.message,
+                          counts: { ...counts },
+                          completedTypes: [...completedTypes],
+                          liveReady: true,
+                          movieReady: vodCompletedVerified,
+                          seriesReady: seriesCompletedVerified,
+                          categoriesReady: true,
+                          bucketSeq: bucketSeqRef.current,
+                          stalkerResume: persistedResume
+                        } as any);
+                      } catch {}
+                    });
                 }
               }
             }
           );
         } finally {
+          if (movieBuffer.length > 0 || seriesBuffer.length > 0) {
+            await enqueueDbFlush(true);
+          }
+          await dbWriteChain.catch(() => {});
+          if (pendingVodCheckpoints.length > 0 && movieBuffer.length === 0) {
+            commitCheckpointPages('vod', pendingVodCheckpoints.splice(0));
+          }
+          if (pendingSerCheckpoints.length > 0 && seriesBuffer.length === 0) {
+            commitCheckpointPages('series', pendingSerCheckpoints.splice(0));
+          }
           syncResumePageArrays();
         }
       })();
@@ -2246,7 +2767,13 @@ export class ExtractionService {
 
       // Single Consumer final flush & wait for ALL pending IDB writes to complete
       await enqueueDbFlush(true);
-      await dbWriteChain;
+      await dbWriteChain.catch(() => {});
+      if (pendingVodCheckpoints.length > 0 && movieBuffer.length === 0) {
+        commitCheckpointPages('vod', pendingVodCheckpoints.splice(0));
+      }
+      if (pendingSerCheckpoints.length > 0 && seriesBuffer.length === 0) {
+        commitCheckpointPages('series', pendingSerCheckpoints.splice(0));
+      }
       syncResumePageArrays();
 
       if (missingMovieCats.length > 0) {
@@ -2266,11 +2793,25 @@ export class ExtractionService {
       persistedResume.vod.completed = vodDone;
       persistedResume.series.completed = seriesDone;
 
-      if (vodDone && vodTotalElapsedMs === null) {
-        vodTotalElapsedMs = Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - extractStartPerf));
+      if (vodDone) {
+        if (sectionStats.movie.startedAt === null) sectionStats.movie.startedAt = Date.now();
+        if (sectionStats.movie.endedAt === null) sectionStats.movie.endedAt = Date.now();
+        sectionStats.movie.completed = true;
+        sectionStats.movie.remainingPages = 0;
+        sectionStats.movie.retryingPages = 0;
+        if (vodTotalElapsedMs === null) {
+          vodTotalElapsedMs = computeDurationMs(sectionStats.movie.startedAt, sectionStats.movie.endedAt, Date.now());
+        }
       }
-      if (seriesDone && seriesTotalElapsedMs === null) {
-        seriesTotalElapsedMs = Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - extractStartPerf));
+      if (seriesDone) {
+        if (sectionStats.series.startedAt === null) sectionStats.series.startedAt = Date.now();
+        if (sectionStats.series.endedAt === null) sectionStats.series.endedAt = Date.now();
+        sectionStats.series.completed = true;
+        sectionStats.series.remainingPages = 0;
+        sectionStats.series.retryingPages = 0;
+        if (seriesTotalElapsedMs === null) {
+          seriesTotalElapsedMs = computeDurationMs(sectionStats.series.startedAt, sectionStats.series.endedAt, Date.now());
+        }
       }
 
       if (vodDone && !completedTypes.includes('movie')) completedTypes.push('movie');
@@ -2290,8 +2831,14 @@ export class ExtractionService {
         const failedVodCount = catalogResult.vodCompleteness.failedCategories.length;
         const failedSeriesCount = catalogResult.seriesCompleteness.failedCategories.length;
         const partialMessage = `لم يكتمل استخراج جميع المجموعات (أفلام فاشلة: ${failedVodCount}، مسلسلات فاشلة: ${failedSeriesCount})`;
-        const partialStatus = {
-          stage: 'paused' as const,
+        const partialReport = buildAndPublishReport('incomplete', {
+          failedMoviesCategories: failedVodCount,
+          failedSeriesCategories: failedSeriesCount,
+          incompleteReason: partialMessage
+        });
+        const partialStatus: ExtractionProgress = {
+          runId,
+          stage: 'paused',
           percent: Math.min(96, Math.max(latestStalkerProgress.percent, 80)),
           message: partialMessage,
           counts: { ...counts },
@@ -2300,42 +2847,81 @@ export class ExtractionService {
           movieReady: vodDone,
           seriesReady: seriesDone,
           categoriesReady: true,
+          telemetry: buildTelemetrySnapshot(partialReport.totalEndedAt),
+          finalReport: partialReport
+        };
+        onCheckpoint?.({
+          percent: partialStatus.percent,
+          counts: partialStatus.counts,
+          completedTypes: partialStatus.completedTypes,
+          liveReady: true,
+          movieReady: vodDone,
+          seriesReady: seriesDone,
+          categoriesReady: true,
           bucketSeq: bucketSeqRef.current,
           stalkerResume: persistedResume
-        };
+        });
         finalPerfStatus = 'paused';
         persistMergedPerfTelemetry(catalogResult.perfReport, 'paused', partialMessage);
-        await setPlaylistExtractionStatus(playlistId, partialStatus as any);
-        onProgress(partialStatus);
+        await setPlaylistExtractionStatus(playlistId, {
+          ...partialStatus,
+          bucketSeq: bucketSeqRef.current,
+          stalkerResume: persistedResume
+        } as any);
+        emitStalkerProgress(partialStatus);
         return false;
       }
 
       finalPerfStatus = 'completed';
       persistMergedPerfTelemetry(catalogResult.perfReport, 'completed');
+      const finalReport = buildAndPublishReport('completed');
 
-      const finalStatus = {
-        stage: 'completed' as const,
+      const finalStatus: ExtractionProgress = {
+        runId,
+        stage: 'completed',
         percent: 100,
         message: 'اكتمل تجهيز بوابة Stalker بنجاح',
         counts: { ...counts },
-        completedTypes: ['live', 'movie', 'series'] as ('live' | 'movie' | 'series')[],
+        completedTypes: ['live', 'movie', 'series'],
         liveReady: true,
         movieReady: true,
         seriesReady: true,
         categoriesReady: true,
+        telemetry: buildTelemetrySnapshot(finalReport.totalEndedAt),
+        finalReport
+      };
+      await setPlaylistExtractionStatus(playlistId, {
+        ...finalStatus,
         bucketSeq: bucketSeqRef.current,
         stalkerResume: persistedResume
-      };
-      await setPlaylistExtractionStatus(playlistId, finalStatus as any);
-      onProgress(finalStatus);
+      } as any);
+      emitStalkerProgress(finalStatus);
       return true;
     } catch (err: any) {
-      finalPerfStatus = err?.name === 'AbortError' || signal?.aborted ? 'aborted' : 'error';
+      try {
+        onCheckpoint?.({
+          percent: latestStalkerProgress.percent,
+          counts: { ...counts },
+          completedTypes: [...completedTypes],
+          liveReady: latestStalkerProgress.liveReady,
+          movieReady: latestStalkerProgress.movieReady,
+          seriesReady: latestStalkerProgress.seriesReady,
+          categoriesReady: true,
+          bucketSeq: bucketSeqRef.current,
+          stalkerResume: persistedResumeRef
+        });
+      } catch {}
+      const isAborted = err?.name === 'AbortError' || signal?.aborted;
+      finalPerfStatus = isAborted ? 'aborted' : 'error';
+      if (!isAborted) {
+        buildAndPublishReport('error', { incompleteReason: err?.message || String(err) });
+      }
       if (!perfSavedByExtract) {
         persistMergedPerfTelemetry(null, finalPerfStatus, finalPerfStatus === 'error' ? (err?.message || String(err)) : undefined);
       }
       throw err;
     } finally {
+      clearInterval(telemetryTicker);
       if (!perfSavedByExtract && getStalkerExtractionPerfReportData()) {
         persistMergedPerfTelemetry(getStalkerExtractionPerfReportData(), finalPerfStatus === 'in_progress' ? 'paused' : finalPerfStatus);
       }

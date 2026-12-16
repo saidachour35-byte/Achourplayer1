@@ -106,6 +106,9 @@ function isPrivateOrReservedIp(ip: string): boolean {
   return true;
 }
 
+const safePortalHostCache = new Map<string, { expiresAt: number }>();
+const SAFE_DNS_CACHE_TTL_MS = 60_000;
+
 async function assertSafeExternalPortalUrl(rawInput: string): Promise<URL> {
   let sanitized = String(rawInput || '').trim();
   if (!sanitized) throw new Error('Missing portal URL');
@@ -132,15 +135,21 @@ async function assertSafeExternalPortalUrl(rawInput: string): Promise<URL> {
     }
     return urlObj;
   }
+  const cachedDns = safePortalHostCache.get(hostname);
+  if (cachedDns && cachedDns.expiresAt > Date.now()) {
+    return urlObj;
+  }
   const resolved = await dns.promises.lookup(hostname, { all: true });
   if (!resolved || resolved.length === 0) {
     throw new Error('Unable to resolve portal host');
   }
   for (const addr of resolved) {
     if (isPrivateOrReservedIp(addr.address)) {
+      safePortalHostCache.delete(hostname);
       throw new Error('Resolved IP address is private or loopback');
     }
   }
+  safePortalHostCache.set(hostname, { expiresAt: Date.now() + SAFE_DNS_CACHE_TTL_MS });
   return urlObj;
 }
 
@@ -242,12 +251,16 @@ async function performStalkerRequest(
   portalUrlObj: URL,
   mac: string,
   queryParams: Record<string, string>,
-  token?: string
-): Promise<{ status: number; data: any; endpoint: string }> {
+  token?: string,
+  outerSignal?: AbortSignal
+): Promise<{ status: number; data: any; endpoint: string; errorDetail?: string }> {
   const cleanMac = sanitizeStalkerMac(mac);
   const { sn } = deriveStalkerSerial(cleanMac);
   const baseKey = portalUrlObj.toString().replace(/\/+$/, '').split('?')[0];
-  const candidates = buildStalkerCandidateEndpoints(baseKey);
+  const cachedEndpoint = stalkerResolvedEndpointCache.get(baseKey);
+  const allCandidates = buildStalkerCandidateEndpoints(baseKey);
+  const isPagingListAction = queryParams.action === 'get_ordered_list';
+  const candidates = cachedEndpoint && isPagingListAction ? [cachedEndpoint] : allCandidates;
 
   const sessionKey = `${portalUrlObj.origin}|${cleanMac}`;
   const existingCookies = stalkerSessionCookies.get(sessionKey);
@@ -262,7 +275,6 @@ async function performStalkerRequest(
     }
   }
 
-  const cachedEndpoint = stalkerResolvedEndpointCache.get(baseKey);
   const headers: Record<string, string> = {
     'User-Agent': 'Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Mobile Safari/533.3',
     'X-User-Agent': 'Model: MAG250; Link: WiFi',
@@ -281,6 +293,7 @@ async function performStalkerRequest(
   const getStatusPriority = (s: number) => {
     if (s === 429) return 5;
     if (s === 512 || s === 403 || s === 401) return 4;
+    if (s === 504 || s === 408) return 4;
     if (s >= 500 && s !== 502) return 3;
     if (s > 0 && s !== 404 && s !== 502) return 2;
     if (s === 404) return 1;
@@ -290,9 +303,21 @@ async function performStalkerRequest(
   let lastStatus = 502;
   let lastData: any = null;
   let lastEndpoint = candidates[0] || baseKey;
-  const reqTimeout = queryParams.action === 'get_all_channels' ? 45000 : 15000;
+  let lastErrDetail: string | undefined;
+  const reqTimeout = queryParams.action === 'get_all_channels' ? 44000 : 14000;
+  const overallDeadlineAt = Date.now() + (queryParams.action === 'get_all_channels' ? 46000 : 16500);
 
   for (const endpoint of candidates) {
+    if (outerSignal?.aborted) {
+      return { status: 499, data: null, endpoint: lastEndpoint, errorDetail: 'client_aborted' };
+    }
+    const remainingBudgetMs = overallDeadlineAt - Date.now();
+    if (remainingBudgetMs <= 250) {
+      lastStatus = 504;
+      lastErrDetail = 'overall_proxy_timeout';
+      break;
+    }
+
     const search = new URLSearchParams();
     Object.entries(queryParams).forEach(([k, v]) => {
       if (v !== undefined && v !== null) {
@@ -303,9 +328,21 @@ async function performStalkerRequest(
       search.set('JsHttpRequest', '1-xml');
     }
     const targetUrl = `${endpoint}?${search.toString()}`;
+
+    const attemptTimeoutMs = Math.min(reqTimeout, remainingBudgetMs);
+    const attemptAbort = new AbortController();
+    let timedOut = false;
+    const onOuterAbort = () => attemptAbort.abort();
+    outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
+    const attemptTimer = setTimeout(() => {
+      timedOut = true;
+      attemptAbort.abort();
+    }, attemptTimeoutMs);
+
     try {
       const response = await axios.get(targetUrl, {
-        timeout: reqTimeout,
+        timeout: attemptTimeoutMs,
+        signal: attemptAbort.signal,
         headers,
         maxRedirects: 5,
         httpsAgent: insecureHttpsAgent,
@@ -349,25 +386,44 @@ async function performStalkerRequest(
       if (parsed !== null && response.status !== 404) {
         lastData = parsed;
       }
-      if (response.status === 429) {
+      if (response.status === 429 || response.status === 401 || response.status === 403 || response.status === 512) {
         break;
       }
-      if (cachedEndpoint && endpoint === cachedEndpoint && response.status !== 404) {
-        break;
+      if (cachedEndpoint && endpoint === cachedEndpoint) {
+        if (response.status === 404) {
+          stalkerResolvedEndpointCache.delete(baseKey);
+        } else {
+          break;
+        }
       }
     } catch (err: any) {
-      const errStatus = err?.response?.status || 502;
+      if (outerSignal?.aborted) {
+        return { status: 499, data: null, endpoint: lastEndpoint, errorDetail: 'client_aborted' };
+      }
+      const isTimeoutErr =
+        timedOut ||
+        err?.code === 'ECONNABORTED' ||
+        err?.code === 'ETIMEDOUT' ||
+        /timeout/i.test(String(err?.message || ''));
+      const errStatus = isTimeoutErr ? 504 : (err?.response?.status || 502);
+      lastErrDetail = err?.message || (isTimeoutErr ? 'Upstream portal request timed out' : undefined);
       if (getStatusPriority(errStatus) > getStatusPriority(lastStatus)) {
         lastStatus = errStatus;
         lastEndpoint = endpoint;
       }
       if (cachedEndpoint && endpoint === cachedEndpoint) {
+        if (!isTimeoutErr && errStatus === 404) {
+          stalkerResolvedEndpointCache.delete(baseKey);
+        }
         break;
       }
+    } finally {
+      clearTimeout(attemptTimer);
+      outerSignal?.removeEventListener('abort', onOuterAbort);
     }
   }
 
-  return { status: lastStatus, data: lastData, endpoint: lastEndpoint };
+  return { status: lastStatus, data: lastData, endpoint: lastEndpoint, errorDetail: lastErrDetail };
 }
 
 // IPTV Proxies
@@ -786,8 +842,17 @@ app.get('/api/proxy/stalker', async (req, res) => {
     forwardedParams.type = (forwardedParams.action === 'handshake' || forwardedParams.action === 'get_profile') ? 'stb' : 'itv';
   }
 
+  const reqAbort = new AbortController();
+  const onReqClose = () => {
+    reqAbort.abort();
+  };
+  req.on('close', onReqClose);
+
   try {
-    const result = await performStalkerRequest(portalUrlObj, mac, forwardedParams, token);
+    const result = await performStalkerRequest(portalUrlObj, mac, forwardedParams, token, reqAbort.signal);
+    if (reqAbort.signal.aborted || res.headersSent || res.writableEnded) {
+      return;
+    }
     if (result.status >= 200 && result.status < 300 && result.data !== null) {
       return res.json(result.data);
     }
@@ -801,12 +866,17 @@ app.get('/api/proxy/stalker', async (req, res) => {
         ? `البوابة رفضت الاتصال من خادم المعاينة السحابي (كود ${result.status}) — قد تحظر البوابة عناوين السيرفرات السحابية أو عنوان MAC غير مُفعّل؛ على تطبيق Android/Fire TV يتم الاتصال مباشرةً من جهازك.`
         : result.status === 429
         ? `تم تجاوز حد الطلبات المؤقت من البوابة (كود 429) — انتظر لحظة ثم أعد المحاولة.`
+        : result.status === 504
+        ? `Stalker portal request timeout (HTTP 504)${result.errorDetail ? `: ${result.errorDetail}` : ''}`
         : `Stalker portal returned non-JSON or error status (HTTP ${result.status})`;
     return res.status(safeStatus).json({
       error: errDetail,
       upstreamStatus: result.status
     });
   } catch (error: any) {
+    if (reqAbort.signal.aborted || res.headersSent || res.writableEnded) {
+      return;
+    }
     const lastStatus = error?.response?.status || 502;
     console.warn(`[Stalker Proxy] ${portalUrlObj.origin} error: ${error?.message}`);
     return res.status(getSafeHttpStatus(lastStatus, 502)).json({
@@ -814,6 +884,8 @@ app.get('/api/proxy/stalker', async (req, res) => {
       message: error?.message,
       upstreamStatus: lastStatus
     });
+  } finally {
+    req.off('close', onReqClose);
   }
 });
 

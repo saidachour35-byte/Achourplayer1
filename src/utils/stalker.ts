@@ -25,7 +25,11 @@ export interface StalkerCategoryResumeInfo {
   totalReported?: number;
   perPage?: number;
   startPage?: number;
+  expectedPages?: number;
+  pageOffset?: number;
+  firstPageSignature?: string;
   completedPages?: number[];
+  failedPages?: number[];
   useGenreParam?: boolean;
   savedCount?: number;
   emptyConfirmed?: boolean;
@@ -36,17 +40,31 @@ export interface StalkerCatalogResumeState {
     completed?: boolean;
     wildcardCompleted?: boolean;
     useGenreParam?: boolean;
+    totalReported?: number;
+    perPage?: number;
+    expectedPages?: number;
+    pageOffset?: number;
+    firstPageSignature?: string;
     categories?: Record<string, StalkerCategoryResumeInfo>;
     savedCountByCategory?: Record<string, number>;
     seenIds?: string[] | Set<string>;
+    completedPages?: number[] | Set<number>;
+    failedPages?: number[] | Set<number>;
   };
   series?: {
     completed?: boolean;
     wildcardCompleted?: boolean;
     useGenreParam?: boolean;
+    totalReported?: number;
+    perPage?: number;
+    expectedPages?: number;
+    pageOffset?: number;
+    firstPageSignature?: string;
     categories?: Record<string, StalkerCategoryResumeInfo>;
     savedCountByCategory?: Record<string, number>;
     seenIds?: string[] | Set<string>;
+    completedPages?: number[] | Set<number>;
+    failedPages?: number[] | Set<number>;
   };
 }
 
@@ -58,10 +76,15 @@ export interface StalkerPageCheckpointEvent {
   perPage?: number;
   startPage?: number;
   expectedPages?: number;
+  pageOffset?: number;
+  firstPageSignature?: string;
   categoryCompleted?: boolean;
   emptyConfirmed?: boolean;
   useGenreParam?: boolean;
   wildcardCompleted?: boolean;
+  pageFailed?: boolean;
+  failedPage?: number;
+  pageSaved?: boolean;
 }
 
 export interface StalkerCategoryItem {
@@ -124,6 +147,7 @@ export interface StalkerCollectionCompleteness {
 const TOKEN_TTL_MS = 10 * 60 * 1000;
 const tokenCache = new Map<string, TokenCacheEntry>();
 const inflightAuthCache = new Map<string, Promise<StalkerAuthResult>>();
+const inflightForceAuthCache = new Map<string, Promise<StalkerAuthResult>>();
 const nativeEndpointCache = new Map<string, string>();
 const nativeSessionCookies = new Map<string, Map<string, string>>();
 const inflightCreateLinkCache = new Map<string, Promise<string>>();
@@ -232,6 +256,7 @@ export interface StalkerExtractionPerfReport {
   generatedAt: string;
   platform: 'native' | 'web';
   finalStatus: 'completed' | 'paused' | 'error' | 'aborted' | 'in_progress';
+  stopReason?: string;
   timings: {
     totalExtractMs: number;
     authMs: number;
@@ -249,6 +274,11 @@ export interface StalkerExtractionPerfReport {
     extractedWithItems: number;
     emptyReturnedPages: number;
     failedOrUnrecognizedPages: number;
+    succeededPages?: number;
+    failedPages?: number;
+    pendingPages?: number;
+    retryCount?: number;
+    lastProcessedPage?: { mediaType: 'vod' | 'series'; categoryId: string; page: number } | null;
     vodRequested: number;
     vodReceived: number;
     vodExtractedWithItems: number;
@@ -277,6 +307,8 @@ export interface StalkerExtractionPerfReport {
     totalHttpRequests: number;
     succeededRequests: number;
     failedRequests: number;
+    duplicateRequestsSkipped?: number;
+    retriedRequests?: number;
     vodRequests: number;
     seriesRequests: number;
     wildcardRequests: number;
@@ -301,6 +333,8 @@ export interface StalkerExtractionPerfReport {
     categoryLimit: number;
     perCategoryPageLimit: number;
     observedPeakHttpConcurrency: number;
+    activeWorkers?: number;
+    peakWorkers?: number;
     effectiveSpeedupRatio: number;
     executionPattern: 'parallel_shared_pool' | 'sequential_or_low_concurrency' | 'mixed_with_sequential_barriers';
     minAdaptiveGlobal: number;
@@ -815,12 +849,12 @@ const computeLatencyPercentiles = (durations: number[]): StalkerExtractionPerfRe
   };
 };
 
-let stalkerExtractionConcurrency = 20;
+let stalkerExtractionConcurrency = 16;
 export const getStalkerExtractionConcurrency = (): number => stalkerExtractionConcurrency;
 export const setStalkerExtractionConcurrency = (limit: number): void => {
   const num = Number(limit);
   if (!Number.isFinite(num)) return;
-  stalkerExtractionConcurrency = Math.max(1, Math.min(32, Math.floor(num)));
+  stalkerExtractionConcurrency = Math.max(1, Math.min(24, Math.floor(num)));
 };
 
 const activePauseHandles = new Set<symbol>();
@@ -1293,7 +1327,11 @@ async function nativeExecuteRequest(
 
   // Standard fetch fallback
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   const onAbort = () => controller.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
   try {
@@ -1301,6 +1339,14 @@ async function nativeExecuteRequest(
     const text = await res.text();
     return { status: res.status, text, url: res.url, transport: 'native_fetch', capFallbackError };
   } catch (fetchErr: any) {
+    if (timedOut && !signal?.aborted) {
+      const timeoutErr = new Error(
+        capFallbackError
+          ? `cap=${capFallbackError}; fetch=Request timeout after ${timeoutMs}ms`
+          : `Request timeout after ${timeoutMs}ms`
+      );
+      throw timeoutErr;
+    }
     if (capFallbackError && fetchErr && typeof fetchErr === 'object') {
       fetchErr.message = `cap=${capFallbackError}; fetch=${fetchErr.message || String(fetchErr)}`;
     }
@@ -1579,8 +1625,13 @@ export async function stalkerRequest(
     }
 
     const proxyUrl = getPlatformUrl('stalker', cleanPortal, proxyParams);
+    const requestTimeoutMs = queryParams.action === 'get_all_channels' ? 48000 : 18000;
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), queryParams.action === 'get_all_channels' ? 48000 : 18000);
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, requestTimeoutMs);
     const onAbort = () => controller.abort();
     signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -1650,7 +1701,27 @@ export async function stalkerRequest(
       });
       return parsed;
     } catch (err: any) {
-      if (err?.name === 'AbortError' || signal?.aborted) {
+      if (timedOut && !signal?.aborted) {
+        const timeoutErr = new Error(`Request timeout after ${requestTimeoutMs}ms`);
+        if (diagCollector) {
+          pushDiagAttempt({
+            endpointPath: sanitizeEndpointPath(proxyUrl),
+            transport: 'web_proxy',
+            httpStatus: 504,
+            ok: false,
+            jsonParsed: false,
+            error: timeoutErr.message
+          });
+        }
+        finalizePerfCall({
+          httpStatus: 504,
+          ok: false,
+          transport: 'web_proxy',
+          error: timeoutErr.message
+        });
+        throw timeoutErr;
+      }
+      if (signal?.aborted || err?.name === 'AbortError') {
         finalizePerfCall({
           ok: false,
           transport: 'web_proxy',
@@ -1932,6 +2003,13 @@ export const extractStalkerExpiryDate = (payload: any): string | null => {
   return scanRecursive(payload);
 };
 
+export function getLatestCachedStalkerToken(portalUrl: string, macAddress: string): string {
+  const cleanPortal = normalizeStalkerPortalUrl(portalUrl);
+  const cleanMac = normalizeStalkerMac(macAddress);
+  const cached = tokenCache.get(`${cleanPortal}|${cleanMac}`);
+  return cached && cached.expiresAt > Date.now() ? cached.token : '';
+}
+
 export async function authenticateStalkerPortal(
   portalUrl: string,
   macAddress: string,
@@ -1960,7 +2038,12 @@ export async function authenticateStalkerPortal(
     };
   }
 
-  if (!forceRefresh) {
+  if (forceRefresh) {
+    const existingForce = inflightForceAuthCache.get(cacheKey);
+    if (existingForce) {
+      return existingForce;
+    }
+  } else {
     const existingInflight = inflightAuthCache.get(cacheKey);
     if (existingInflight) {
       return existingInflight;
@@ -2254,10 +2337,15 @@ export async function authenticateStalkerPortal(
       if (inflightAuthCache.get(cacheKey) === runAuth) {
         inflightAuthCache.delete(cacheKey);
       }
+      if (inflightForceAuthCache.get(cacheKey) === runAuth) {
+        inflightForceAuthCache.delete(cacheKey);
+      }
     }
   })();
 
-  if (!forceRefresh) {
+  if (forceRefresh) {
+    inflightForceAuthCache.set(cacheKey, runAuth);
+  } else {
     inflightAuthCache.set(cacheKey, runAuth);
   }
   return runAuth;
@@ -3709,11 +3797,44 @@ export async function fetchAllStalkerLiveChannels(
   return collected;
 }
 
+export interface StalkerSectionLivePageStats {
+  startedAt: number | null;
+  endedAt: number | null;
+  completed: boolean;
+  completedPages: number;
+  remainingPages: number;
+  failedPages: number;
+  retryingPages: number;
+  totalKnownPages: number;
+}
+
+export interface StalkerWatchdogDiagnostic {
+  detectedAt: number;
+  idleMs: number;
+  reasonCode:
+    | 'connection_issue'
+    | 'slow_server'
+    | 'db_persistence'
+    | 'retry_backoff'
+    | 'hanging_request'
+    | 'scheduler_stall'
+    | 'healthy';
+  message: string;
+  actionTaken: string;
+}
+
+export interface StalkerLiveCatalogTelemetry {
+  movie: StalkerSectionLivePageStats;
+  series: StalkerSectionLivePageStats;
+  watchdog?: StalkerWatchdogDiagnostic | null;
+}
+
 export interface StalkerSharedCatalogOptions {
   includeVod?: boolean;
   includeSeries?: boolean;
   vodCategoryIds?: Set<string>;
   resumeState?: StalkerCatalogResumeState;
+  retryFailedPagesOnly?: boolean;
   globalConcurrencyLimit?: number;
   categoryConcurrencyLimit?: number;
   perCategoryPageConcurrencyLimit?: number;
@@ -3731,6 +3852,9 @@ export interface StalkerSharedCatalogOptions {
     completeness: StalkerCollectionCompleteness
   ) => Promise<void> | void;
   onCheckpoint?: (event: StalkerPageCheckpointEvent) => void;
+  onTelemetry?: (telemetry: StalkerLiveCatalogTelemetry) => void;
+  onWatchdog?: (diag: StalkerWatchdogDiagnostic) => void;
+  getExternalBackpressureCount?: () => number;
   signal?: AbortSignal;
 }
 
@@ -3752,26 +3876,43 @@ class AdaptiveConcurrencyController {
   currentCategory: number;
   currentPerCat: number;
   private successStreak = 0;
+  private recoveryStreak = 0;
   private rateLimitHits = 0;
   cooldownUntil = 0;
 
-  constructor(baseGlobal = 20, baseCategory = 8, basePerCat = 5) {
-    this.baseGlobal = Math.max(1, Math.min(32, Math.floor(baseGlobal)));
-    this.baseCategory = Math.max(1, Math.min(16, Math.floor(baseCategory)));
-    this.basePerCat = Math.max(1, Math.min(8, Math.floor(basePerCat)));
+  get rateLimit429Count(): number {
+    return this.rateLimitHits;
+  }
+
+  constructor(baseGlobal = 16, baseCategory = 6, basePerCat = 4) {
+    this.baseGlobal = Math.max(1, Math.min(24, Math.floor(baseGlobal)));
+    this.baseCategory = Math.max(1, Math.min(12, Math.floor(baseCategory)));
+    this.basePerCat = Math.max(1, Math.min(6, Math.floor(basePerCat)));
     this.effectiveMaxGlobal = this.baseGlobal;
-    this.currentGlobal = this.baseGlobal;
-    this.currentCategory = this.baseCategory;
-    this.currentPerCat = this.basePerCat;
+    // Gradual ramp-up: start cleanly at ~75% capacity and ramp up on consecutive successes
+    this.currentGlobal = Math.min(this.baseGlobal, Math.max(Math.min(4, this.baseGlobal), Math.floor(this.baseGlobal * 0.75)));
+    this.currentCategory = Math.min(this.baseCategory, Math.max(2, Math.ceil(this.currentGlobal / 2)));
+    this.currentPerCat = Math.min(this.basePerCat, Math.max(2, Math.ceil(this.currentGlobal / 4)));
+  }
+
+  private syncBounds(): void {
+    this.currentCategory = Math.max(1, Math.min(this.baseCategory, Math.ceil(this.currentGlobal / 2)));
+    this.currentPerCat = Math.max(1, Math.min(this.basePerCat, Math.ceil(this.currentGlobal / 4)));
   }
 
   onSuccess(): void {
     if (Date.now() < this.cooldownUntil) return;
     this.successStreak++;
-    if (this.successStreak >= 4 && this.currentGlobal < this.effectiveMaxGlobal) {
+    this.recoveryStreak++;
+    // Recover effective ceiling gradually after sustained stability following rate limits
+    if (this.recoveryStreak >= 14 && this.effectiveMaxGlobal < this.baseGlobal) {
+      this.effectiveMaxGlobal = Math.min(this.baseGlobal, this.effectiveMaxGlobal + 1);
+      this.recoveryStreak = 0;
+    }
+    // Gradual ramp-up: increase by 1 worker every 5 consecutive successes
+    if (this.successStreak >= 5 && this.currentGlobal < this.effectiveMaxGlobal) {
       this.currentGlobal = Math.min(this.effectiveMaxGlobal, this.currentGlobal + 1);
-      this.currentCategory = Math.min(this.baseCategory, Math.max(2, Math.ceil(this.currentGlobal / 2)));
-      this.currentPerCat = Math.min(this.basePerCat, Math.max(2, Math.ceil(this.currentGlobal / 4)));
+      this.syncBounds();
       this.successStreak = 0;
     }
   }
@@ -3795,6 +3936,7 @@ class AdaptiveConcurrencyController {
     const isTransient =
       isRateLimit ||
       isNetworkOrDns ||
+      lower.includes('500') ||
       lower.includes('502') ||
       lower.includes('503') ||
       lower.includes('504') ||
@@ -3802,22 +3944,21 @@ class AdaptiveConcurrencyController {
       lower.includes('invalid json') ||
       lower.includes('unrecognized');
     this.successStreak = 0;
+    this.recoveryStreak = 0;
     if (isRateLimit) {
       this.rateLimitHits++;
-      this.currentGlobal = Math.max(10, Math.floor(this.currentGlobal * 0.85));
-      if (this.rateLimitHits >= 3) {
-        this.effectiveMaxGlobal = Math.max(12, Math.min(this.effectiveMaxGlobal, this.currentGlobal + 2));
+      this.currentGlobal = Math.max(Math.min(4, this.baseGlobal), Math.floor(this.currentGlobal * 0.65));
+      if (this.rateLimitHits >= 2) {
+        this.effectiveMaxGlobal = Math.max(Math.min(6, this.baseGlobal), Math.min(this.effectiveMaxGlobal, this.currentGlobal + 2));
       }
-      this.currentCategory = Math.max(1, Math.min(this.baseCategory, Math.ceil(this.currentGlobal / 2)));
-      this.currentPerCat = Math.max(1, Math.min(this.basePerCat, Math.ceil(this.currentGlobal / 4)));
-      this.cooldownUntil = Math.max(this.cooldownUntil, Date.now() + 600);
+      this.syncBounds();
+      this.cooldownUntil = Math.max(this.cooldownUntil, Date.now() + 900);
     } else if (isTransient) {
-      if (this.currentGlobal > 14) {
-        this.currentGlobal = Math.max(12, this.currentGlobal - 1);
+      if (this.currentGlobal > Math.min(4, this.baseGlobal)) {
+        this.currentGlobal = Math.max(Math.min(4, this.baseGlobal), this.currentGlobal - 1);
       }
-      this.currentCategory = Math.max(1, Math.min(this.baseCategory, Math.ceil(this.currentGlobal / 2)));
-      this.currentPerCat = Math.max(1, Math.min(this.basePerCat, Math.ceil(this.currentGlobal / 4)));
-      this.cooldownUntil = Math.max(this.cooldownUntil, Date.now() + 80);
+      this.syncBounds();
+      this.cooldownUntil = Math.max(this.cooldownUntil, Date.now() + 120);
     }
     return isRateLimit;
   }
@@ -3825,13 +3966,13 @@ class AdaptiveConcurrencyController {
   resetForNextSection(): void {
     this.successStreak = 0;
     this.cooldownUntil = 0;
-    this.currentGlobal = this.effectiveMaxGlobal;
-    this.currentCategory = this.baseCategory;
-    this.currentPerCat = this.basePerCat;
+    this.currentGlobal = Math.min(this.effectiveMaxGlobal, Math.max(Math.min(4, this.baseGlobal), Math.floor(this.effectiveMaxGlobal * 0.75)));
+    this.syncBounds();
   }
 }
 
 interface SharedPoolPageTask {
+  taskKind?: 'fetch_page' | 'probe_cat';
   taskId: string;
   section: 'movie' | 'series';
   categoryKey: string;
@@ -3854,6 +3995,10 @@ interface SharedPoolPageTask {
   maxAttempts: number;
   nextAttemptAt: number;
   isWildcard?: boolean;
+  useGenreParam?: boolean;
+  completedPageSet?: Set<number>;
+  wildcardSig?: string;
+  retryOnly?: boolean;
 }
 
 interface SharedPoolSuccessPayload {
@@ -3938,7 +4083,7 @@ export async function fetchStalkerVodAndSeriesCatalog(
   let duplicateVodItemsSkipped = 0;
   let rawSeriesItemsReceived = 0;
   let duplicateSeriesItemsSkipped = 0;
-  let minAdaptiveGlobal = Math.max(1, Math.min(32, options.globalConcurrencyLimit ?? (getStalkerExtractionConcurrency() || 20)));
+  let minAdaptiveGlobal = Math.max(1, Math.min(24, options.globalConcurrencyLimit ?? (getStalkerExtractionConcurrency() || 16)));
   let phase1VodRejectReason: string | null = null;
   let phase1VodWastedRequests = 0;
   let phase1VodWastedMs = 0;
@@ -3954,9 +4099,69 @@ export async function fetchStalkerVodAndSeriesCatalog(
   let seriesExtractedWithItemsPages = 0;
   let emptyReturnedPages = 0;
   let unrecognizedEnvelopePages = 0;
+  let succeededPagesCount = 0;
+  const failedPageKeys = new Set<string>();
+  let pendingTaskCount = 0;
+  let totalRetriesCount = 0;
+  let duplicateRequestsSkipped = 0;
+  let lastProcessedPage: { mediaType: 'vod' | 'series'; categoryId: string; page: number } | null = null;
+  let activeWorkersCount = 0;
+  let peakWorkersCount = 0;
+  let stopReason = '';
+  let lastBatchEmitError: string | null = null;
 
   let pZeroFallbackRequestsCount = 0;
   let genreFallbackRequestsCount = 0;
+
+  const sectionStartedAt: { movie: number | null; series: number | null } = {
+    movie: null,
+    series: null
+  };
+  const sectionEndedAt: { movie: number | null; series: number | null } = {
+    movie: null,
+    series: null
+  };
+  const sectionSucceededPageKeys = {
+    movie: new Set<string>(),
+    series: new Set<string>()
+  };
+  const knownPagesByCatKey = new Map<string, number>();
+  let latestWatchdogDiag: StalkerWatchdogDiagnostic | null = null;
+  let lastProgressEpoch = Date.now();
+  let lastTelemetryEmitAt = 0;
+
+  // Pre-seed resumed completed pages so remaining/completed metrics start accurately on resume
+  for (const [secKey, secName] of [['vod', 'movie'], ['series', 'series']] as const) {
+    const sr = resumeState?.[secKey];
+    if (!sr) continue;
+    if (Array.isArray(sr.completedPages) || sr.completedPages instanceof Set) {
+      for (const p of sr.completedPages) {
+        sectionSucceededPageKeys[secName].add(`*:${p}`);
+      }
+      if (sr.expectedPages) {
+        knownPagesByCatKey.set(`${secName}:*`, sr.expectedPages);
+      }
+    }
+    if (sr.categories) {
+      for (const [cid, cr] of Object.entries(sr.categories)) {
+        if (Array.isArray(cr?.completedPages)) {
+          for (const p of cr.completedPages) {
+            sectionSucceededPageKeys[secName].add(`${cid}:${p}`);
+          }
+        }
+        if (cr?.expectedPages && cr.expectedPages > 0) {
+          knownPagesByCatKey.set(`${secName}:${cid}`, cr.expectedPages);
+        }
+      }
+    }
+  }
+
+  const recordRealProgress = (section?: 'movie' | 'series', pageKey?: string) => {
+    lastProgressEpoch = Date.now();
+    if (section && pageKey) {
+      sectionSucceededPageKeys[section].add(pageKey);
+    }
+  };
 
   const markPageParsed = (reqType: 'vod' | 'series', parsed: StalkerExtractedListResult | null) => {
     if (!parsed || !parsed.recognizedEnvelope) {
@@ -4286,11 +4491,11 @@ export async function fetchStalkerVodAndSeriesCatalog(
   };
 
   const configuredGlobal =
-    options.globalConcurrencyLimit ?? Math.max(1, Math.min(32, getStalkerExtractionConcurrency() || 20));
+    options.globalConcurrencyLimit ?? Math.max(1, Math.min(24, getStalkerExtractionConcurrency() || 16));
   const adaptive = new AdaptiveConcurrencyController(
     configuredGlobal,
-    options.categoryConcurrencyLimit ?? 8,
-    options.perCategoryPageConcurrencyLimit ?? 5
+    options.categoryConcurrencyLimit ?? 6,
+    options.perCategoryPageConcurrencyLimit ?? 4
   );
 
   const vodCatMap = new Map(vodCategories.map((c) => [c.category_id, c.category_name]));
@@ -4430,6 +4635,7 @@ export async function fetchStalkerVodAndSeriesCatalog(
       generatedAt: new Date().toISOString(),
       platform: isNativeApp() ? 'native' : 'web',
       finalStatus,
+      ...(stopReason ? { stopReason } : {}),
       timings: {
         totalExtractMs: activeMs,
         authMs: 0,
@@ -4447,6 +4653,11 @@ export async function fetchStalkerVodAndSeriesCatalog(
         extractedWithItems: vodExtractedWithItemsPages + seriesExtractedWithItemsPages,
         emptyReturnedPages,
         failedOrUnrecognizedPages: perfCollector.failedRequests + unrecognizedEnvelopePages,
+        succeededPages: succeededPagesCount,
+        failedPages: failedPageKeys.size,
+        pendingPages: pendingTaskCount,
+        retryCount: totalRetriesCount,
+        lastProcessedPage,
         vodRequested: perfCollector.vodRequests,
         vodReceived: vodReceivedPages,
         vodExtractedWithItems: vodExtractedWithItemsPages,
@@ -4468,6 +4679,8 @@ export async function fetchStalkerVodAndSeriesCatalog(
         totalHttpRequests: perfCollector.totalHttpRequests,
         succeededRequests: perfCollector.succeededRequests,
         failedRequests: perfCollector.failedRequests,
+        duplicateRequestsSkipped,
+        retriedRequests: totalRetriesCount,
         vodRequests: perfCollector.vodRequests,
         seriesRequests: perfCollector.seriesRequests,
         wildcardRequests: perfCollector.wildcardRequests,
@@ -4485,6 +4698,8 @@ export async function fetchStalkerVodAndSeriesCatalog(
         categoryLimit: adaptive.baseCategory,
         perCategoryPageLimit: adaptive.basePerCat,
         observedPeakHttpConcurrency: perfCollector.observedPeakHttpConcurrency,
+        activeWorkers: activeWorkersCount,
+        peakWorkers: peakWorkersCount,
         effectiveSpeedupRatio: speedup,
         executionPattern,
         minAdaptiveGlobal,
@@ -4511,11 +4726,11 @@ export async function fetchStalkerVodAndSeriesCatalog(
       },
       completeness: {
         vodCategoriesTotal: vodCategories.length,
-        vodComplete: includeVod ? (vodFailedNow.length === 0 && vodAuditMap.size >= vodCategories.length) : true,
+        vodComplete: includeVod ? (vodFailedNow.length === 0 && failedPageKeys.size === 0) : true,
         vodFailedCategories: vodFailedNow.length,
         vodEmptyConfirmedCategories: vodEmptyNow.length,
         seriesCategoriesTotal: seriesCategories.length,
-        seriesComplete: includeSeries ? (seriesFailedNow.length === 0 && seriesAuditMap.size >= seriesCategories.length) : true,
+        seriesComplete: includeSeries ? (seriesFailedNow.length === 0 && failedPageKeys.size === 0) : true,
         seriesFailedCategories: seriesFailedNow.length,
         seriesEmptyConfirmedCategories: seriesEmptyNow.length
       },
@@ -4529,19 +4744,28 @@ export async function fetchStalkerVodAndSeriesCatalog(
   };
 
   // Single Consumer: fast synchronous in-memory dedup/mapping, decoupled async DB emission pipeline!
+  // Guarded against Promise rejection poisoning so a transient DB/callback error never freezes remaining workers.
   let batchEmitChain: Promise<void> = Promise.resolve();
   let pendingBatchCallbacks = 0;
   const scheduleBatchEmit = async (fn: () => Promise<void> | void) => {
     pendingBatchCallbacks++;
-    batchEmitChain = batchEmitChain.then(async () => {
-      try {
-        await fn();
-      } finally {
-        pendingBatchCallbacks = Math.max(0, pendingBatchCallbacks - 1);
-      }
-    });
-    if (pendingBatchCallbacks >= 100) {
-      await batchEmitChain;
+    batchEmitChain = batchEmitChain
+      .catch(() => {})
+      .then(async () => {
+        try {
+          await fn();
+        } catch (err: any) {
+          if (err?.name === 'AbortError' || signal?.aborted) throw err;
+          const msg = String(err?.message || 'Batch emit callback error');
+          lastBatchEmitError = msg;
+          perfCollector.errorCounts.set(`batchEmit:${msg.slice(0, 100)}`, (perfCollector.errorCounts.get(`batchEmit:${msg.slice(0, 100)}`) || 0) + 1);
+          console.warn('[StalkerCatalog] Non-fatal batch emit error:', msg);
+        } finally {
+          pendingBatchCallbacks = Math.max(0, pendingBatchCallbacks - 1);
+        }
+      });
+    if (pendingBatchCallbacks >= 24) {
+      await batchEmitChain.catch(() => {});
     }
   };
 
@@ -4580,7 +4804,13 @@ export async function fetchStalkerVodAndSeriesCatalog(
   const notifySectionCompleteIfVerified = (section: 'movie' | 'series', comp: StalkerCollectionCompleteness) => {
     if (!comp.isComplete) return;
     const markCompletedPerf = () => {
-      const elapsed = Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - catalogStartPerf));
+      if (sectionEndedAt[section] === null) {
+        sectionEndedAt[section] = Date.now();
+      }
+      const startEpoch = sectionStartedAt[section];
+      const elapsed = startEpoch !== null
+        ? Math.max(1, Math.round(sectionEndedAt[section]! - startEpoch))
+        : Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - catalogStartPerf));
       if (section === 'movie') {
         vodCompletedAtMs = elapsed;
       } else {
@@ -4598,11 +4828,13 @@ export async function fetchStalkerVodAndSeriesCatalog(
       markCompletedPerf();
       return;
     }
-    sectionCompleteChain = sectionCompleteChain.then(async () => {
-      await batchEmitChain;
-      await options.onSectionComplete!(section, comp);
-      markCompletedPerf();
-    });
+    sectionCompleteChain = sectionCompleteChain
+      .catch(() => {})
+      .then(async () => {
+        await batchEmitChain.catch(() => {});
+        await options.onSectionComplete!(section, comp);
+        markCompletedPerf();
+      });
   };
 
   const isKnownVodCat = (cid: string) =>
@@ -4865,310 +5097,17 @@ export async function fetchStalkerVodAndSeriesCatalog(
     return matchedCount;
   };
 
-  // Shared Worker Pool engine: executes queued tasks with adaptive concurrency and backoff
-  const runSharedTaskPool = async (
-    initialTasks: SharedPoolPageTask[],
-    onSectionDrained?: (
-      section: 'movie' | 'series',
-      snapshot: {
-        failedPagesByCatKey: Map<string, Set<number>>;
-        completedCountByCatKey: Map<string, number>;
-        abortedCats: Set<string>;
-      }
-    ) => void
-  ) => {
-    if (initialTasks.length === 0) return { failedPagesByCatKey: new Map<string, Set<number>>(), completedCountByCatKey: new Map<string, number>(), abortedCats: new Set<string>() };
+  const getFreshToken = () => getLatestCachedStalkerToken(cleanPortal, cleanMac) || token;
 
-    const readyQueue: SharedPoolPageTask[] = [...initialTasks];
-    const delayedQueue: SharedPoolPageTask[] = [];
-    const activeCatCounts = new Map<string, number>();
-    const activeSectionCounts = { movie: 0, series: 0 };
-    const drainedSectionsNotified = new Set<'movie' | 'series'>();
-    let activeGlobalCount = 0;
-    let activeDistinctCategories = 0;
-
-    const failedPagesByCatKey = new Map<string, Set<number>>();
-    const completedCountByCatKey = new Map<string, number>();
-    const trailingEmptyCounts = new Map<string, number>();
-    const duplicateFirstCounts = new Map<string, number>();
-    const abortedCats = new Set<string>();
-
-    const waiters = new Set<() => void>();
-
-    const notifyScheduler = () => {
-      if (waiters.size === 0) return;
-      const list = Array.from(waiters);
-      waiters.clear();
-      for (const fn of list) {
-        try { fn(); } catch {}
-      }
-    };
-
-    const promoteDelayed = () => {
-      const now = Date.now();
-      for (let i = delayedQueue.length - 1; i >= 0; i--) {
-        if (delayedQueue[i].nextAttemptAt <= now) {
-          const [t] = delayedQueue.splice(i, 1);
-          if (!abortedCats.has(t.categoryKey)) {
-            readyQueue.push(t);
-          }
-        }
-      }
-    };
-
-    const pickEligibleTask = (): SharedPoolPageTask | null => {
-      promoteDelayed();
-      if (Date.now() < adaptive.cooldownUntil) return null;
-      if (activeGlobalCount >= adaptive.currentGlobal) return null;
-
-      if (readyQueue.length > 0 && readyQueue[0].isWildcard) {
-        const cand = readyQueue.shift()!;
-        if (abortedCats.has(cand.categoryKey)) {
-          return pickEligibleTask();
-        }
-        return cand;
-      }
-
-      for (let i = 0; i < readyQueue.length; i++) {
-        const cand = readyQueue[i];
-        if (abortedCats.has(cand.categoryKey)) {
-          readyQueue.splice(i, 1);
-          i--;
-          continue;
-        }
-        if (cand.isWildcard) {
-          readyQueue.splice(i, 1);
-          return cand;
-        }
-        const catActive = activeCatCounts.get(cand.categoryKey) || 0;
-        const perCatOk = catActive < adaptive.currentPerCat;
-        const catCapOk = catActive > 0 || activeDistinctCategories < adaptive.currentCategory;
-        if (perCatOk && catCapOk) {
-          readyQueue.splice(i, 1);
-          return cand;
-        }
-      }
-      return null;
-    };
-
-    const releaseSlots = (catKey: string, sec: 'movie' | 'series') => {
-      activeGlobalCount = Math.max(0, activeGlobalCount - 1);
-      activeSectionCounts[sec] = Math.max(0, activeSectionCounts[sec] - 1);
-      const prev = activeCatCounts.get(catKey) || 0;
-      const next = Math.max(0, prev - 1);
-      if (next === 0) {
-        activeCatCounts.delete(catKey);
-        if (prev > 0) activeDistinctCategories = Math.max(0, activeDistinctCategories - 1);
-      } else {
-        activeCatCounts.set(catKey, next);
-      }
-    };
-
-    const maybeNotifySectionDrained = (sec: 'movie' | 'series') => {
-      if (!onSectionDrained || drainedSectionsNotified.has(sec)) return;
-      if (activeSectionCounts[sec] > 0) return;
-      const hasReady = readyQueue.some((t) => t.section === sec && !abortedCats.has(t.categoryKey));
-      if (hasReady) return;
-      const hasDelayed = delayedQueue.some((t) => t.section === sec && !abortedCats.has(t.categoryKey));
-      if (hasDelayed) return;
-      drainedSectionsNotified.add(sec);
-      try {
-        onSectionDrained(sec, { failedPagesByCatKey, completedCountByCatKey, abortedCats });
-      } catch {}
-    };
-
-    const waitForSlotOrTimer = async () => {
-      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-      let earliestWake = 150;
-      const now = Date.now();
-      if (adaptive.cooldownUntil > now) {
-        const cdRem = Math.max(25, adaptive.cooldownUntil - now);
-        if (cdRem < earliestWake) earliestWake = cdRem;
-      }
-      for (const dt of delayedQueue) {
-        const rem = Math.max(10, dt.nextAttemptAt - now);
-        if (rem < earliestWake) earliestWake = rem;
-      }
-      await new Promise<void>((resolve) => {
-        let settled = false;
-        let timerId: ReturnType<typeof setTimeout> | null = null;
-        const done = () => {
-          if (settled) return;
-          settled = true;
-          waiters.delete(done);
-          if (timerId) {
-            clearTimeout(timerId);
-            timerId = null;
-          }
-          resolve();
-        };
-        waiters.add(done);
-        timerId = setTimeout(done, earliestWake);
-      });
-    };
-
-    const workerCount = adaptive.baseGlobal;
-    const workers = Array.from({ length: workerCount }, async () => {
-      while (true) {
-        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-        await waitWhileStalkerPaused(signal);
-
-        const task = pickEligibleTask();
-        if (!task) {
-          const allEmpty = readyQueue.length === 0 && delayedQueue.length === 0 && activeGlobalCount === 0;
-          if (allEmpty) break;
-          await waitForSlotOrTimer();
-          continue;
-        }
-
-        // Acquire global + category slots
-        activeGlobalCount++;
-        activeSectionCounts[task.section]++;
-        const prevCatActive = activeCatCounts.get(task.categoryKey) || 0;
-        activeCatCounts.set(task.categoryKey, prevCatActive + 1);
-        if (prevCatActive === 0) activeDistinctCategories++;
-
-        let requestItems: any[] = [];
-        let requestTotal = task.totalReported;
-        let succeeded = false;
-        let errorMsg = '';
-
-        try {
-          const waitCooldown = adaptive.cooldownUntil - Date.now();
-          if (waitCooldown > 0) {
-            await new Promise((r) => setTimeout(r, Math.min(waitCooldown, 1500)));
-          }
-          if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-
-          const apiPage = String(task.logicalPage + task.pageOffset);
-          const rawRes = await stalkerRequest(
-            portalUrl,
-            macAddress,
-            { ...task.baseQuery, p: apiPage },
-            token,
-            signal
-          );
-          const parsed = extractStalkerList(rawRes);
-          markPageParsed(task.reqType, parsed);
-          if (!parsed.recognizedEnvelope) {
-            throw new Error('Unrecognized Stalker list response envelope');
-          }
-          if (
-            parsed.items.length === 0 &&
-            task.hasReliableTotal &&
-            task.logicalPage < task.minExpectedPagesFromFirstCount
-          ) {
-            throw new Error('Transient empty page inside reported range');
-          }
-          requestItems = parsed.items;
-          if (parsed.hasTotalItems && parsed.rawTotalItems > requestTotal) {
-            requestTotal = parsed.rawTotalItems;
-          }
-          succeeded = true;
-        } catch (err: any) {
-          if (err?.name === 'AbortError' || signal?.aborted) {
-            releaseSlots(task.categoryKey, task.section);
-            notifyScheduler();
-            throw err;
-          }
-          errorMsg = String(err?.message || 'Request failed');
-        }
-
-        // CRITICAL: Release worker slot & category slot IMMEDIATELY before backoff scheduling!
-        releaseSlots(task.categoryKey, task.section);
-
-        if (succeeded) {
-          adaptive.onSuccess();
-
-          if (
-            requestItems.length === 0 &&
-            task.logicalPage > task.minExpectedPagesFromFirstCount
-          ) {
-            const emptyCnt = (trailingEmptyCounts.get(task.categoryKey) || 0) + 1;
-            trailingEmptyCounts.set(task.categoryKey, emptyCnt);
-            if (emptyCnt >= 2) {
-              abortedCats.add(task.categoryKey);
-            }
-            maybeNotifySectionDrained(task.section);
-            notifyScheduler();
-            continue;
-          }
-
-          if (
-            requestItems.length > 0 &&
-            task.logicalPage <= 4 &&
-            task.firstPageSignature &&
-            pageQuickSignature(requestItems) === task.firstPageSignature
-          ) {
-            const dupCnt = (duplicateFirstCounts.get(task.categoryKey) || 0) + 1;
-            duplicateFirstCounts.set(task.categoryKey, dupCnt);
-            if (dupCnt >= 3) {
-              abortedCats.add(task.categoryKey);
-            }
-            maybeNotifySectionDrained(task.section);
-            notifyScheduler();
-            continue;
-          }
-
-          trailingEmptyCounts.delete(task.categoryKey);
-          if (requestItems.length > 0) {
-            const matched = await consumePageItemsSync(task.section, requestItems, {
-              fallbackCatId: task.isWildcard ? undefined : task.categoryId,
-              catOrderIdx: task.catOrderIdx,
-              logicalPage: task.logicalPage,
-              perPage: task.perPage,
-              totalExpected: requestTotal,
-              deferUncatInWildcard: Boolean(task.isWildcard && (task.section === 'movie' ? vodCategories.length > 0 : seriesCategories.length > 0)),
-              onlySeriesFlag: task.onlySeriesFlag,
-              inVodFallback: task.inVodFallback,
-              recordPageCheckpoint: !task.isWildcard
-            });
-            completedCountByCatKey.set(
-              task.categoryKey,
-              (completedCountByCatKey.get(task.categoryKey) || 0) + matched
-            );
-          } else if (!task.isWildcard && options.onCheckpoint) {
-            options.onCheckpoint({
-              mediaType: task.section,
-              categoryId: task.categoryId,
-              page: task.logicalPage,
-              totalReported: requestTotal,
-              perPage: task.perPage
-            });
-          }
-        } else {
-          const isRateLimit = adaptive.onError(errorMsg);
-          const isNetworkOrDns = /unable to resolve|unknownhost|no address|failed to fetch|failed to connect|network|econn|enotfound|eai_again|err_name_not_resolved|timeout|502|503|504/i.test(errorMsg);
-          if (adaptive.currentGlobal < minAdaptiveGlobal) {
-            minAdaptiveGlobal = adaptive.currentGlobal;
-          }
-          if (task.attempt + 1 < task.maxAttempts && !abortedCats.has(task.categoryKey)) {
-            const baseDelay = isRateLimit ? 1400 : isNetworkOrDns ? 1100 : 400;
-            const delayMs = Math.min(
-              15000,
-              baseDelay * Math.pow(2, Math.min(task.attempt, 4)) + Math.floor(Math.random() * 250)
-            );
-            task.attempt += 1;
-            task.nextAttemptAt = Date.now() + delayMs;
-            delayedQueue.push(task);
-          } else {
-            let fSet = failedPagesByCatKey.get(task.categoryKey);
-            if (!fSet) {
-              fSet = new Set<number>();
-              failedPagesByCatKey.set(task.categoryKey, fSet);
-            }
-            fSet.add(task.logicalPage);
-          }
-        }
-
-        maybeNotifySectionDrained(task.section);
-        notifyScheduler();
-      }
-    });
-
-    await Promise.all(workers);
-    return { failedPagesByCatKey, completedCountByCatKey, abortedCats };
-  };
+  // Track exact in-session page completion & failure per categoryKey (`section:catId` or `section:*`)
+  const completedCountByCatKey = new Map<string, number>();
+  const failedPagesByCatKey = new Map<string, Set<number>>();
+  const abortedCats = new Set<string>();
+  const expectedCountsByCatKey = new Map<string, number>();
+  const trailingEmptyCounts = new Map<string, number>();
+  const duplicateFirstCounts = new Map<string, number>();
+  const dispatchedQueryKeys = new Set<string>();
+  const dispatchedProbeKeys = new Set<string>();
 
   type FirstPageProbeResult = {
     ok: boolean;
@@ -5182,15 +5121,14 @@ export async function fetchStalkerVodAndSeriesCatalog(
     minExpectedPagesFromFirstCount: number;
     actualStartPage: number;
     pageOffset: number;
+    failedByAbort?: boolean;
   };
-
-  // Cache Page-1 probes captured during unpopulated-category checks so Phase 2 reuses them with zero duplicate HTTP calls
-  const prefetchedCatFirstPage = new Map<string, FirstPageProbeResult>();
 
   // Helper: fetch Page 1 (detecting 0-index vs 1-index automatically) for either Bulk Probe or Category Probe
   const probeFirstPage = async (
     reqType: 'vod' | 'series',
-    baseQuery: Record<string, string>
+    baseQuery: Record<string, string>,
+    probeSignalFactory?: (pageNum: number) => { reqSignal: AbortSignal; cleanup: () => void }
   ): Promise<FirstPageProbeResult> => {
     const indexKey = `${cleanPortal}|${reqType}`;
     const startPageNum = zeroIndexedTypes.has(indexKey) ? 0 : 1;
@@ -5201,21 +5139,26 @@ export async function fetchStalkerVodAndSeriesCatalog(
       await waitWhileStalkerPaused(signal);
       const cdRem = adaptive.cooldownUntil - Date.now();
       if (cdRem > 0) {
-        await new Promise((r) => setTimeout(r, Math.min(cdRem, 2000)));
+        await new Promise((r) => setTimeout(r, Math.min(cdRem, 1800)));
       }
+      const reqGuard = probeSignalFactory ? probeSignalFactory(startPageNum) : null;
       try {
         firstRes = await stalkerRequest(
           portalUrl,
           macAddress,
           { ...baseQuery, p: String(startPageNum) },
-          token,
-          signal
+          getFreshToken(),
+          reqGuard ? reqGuard.reqSignal : signal
         );
+        reqGuard?.cleanup();
         adaptive.onSuccess();
         break;
       } catch (err: any) {
-        if (err?.name === 'AbortError' || signal?.aborted) throw err;
-        const errText = String(err?.message || '');
+        reqGuard?.cleanup();
+        if (signal?.aborted) throw err;
+        const isTimeoutAbort = err?.name === 'AbortError' && Boolean(reqGuard?.reqSignal?.aborted);
+        if (err?.name === 'AbortError' && !isTimeoutAbort) throw err;
+        const errText = isTimeoutAbort ? 'Request timeout after 25000ms' : String(err?.message || '');
         const isRateLimit = adaptive.onError(errText);
         if (adaptive.currentGlobal < minAdaptiveGlobal) {
           minAdaptiveGlobal = adaptive.currentGlobal;
@@ -5235,7 +5178,8 @@ export async function fetchStalkerVodAndSeriesCatalog(
             pageOffset: startPageNum === 0 ? -1 : 0
           };
         }
-        const isNetOrDns = /unable to resolve|unknownhost|no address|failed to fetch|failed to connect|network|econn|enotfound|eai_again|timeout|502|503|504/i.test(errText);
+        totalRetriesCount++;
+        const isNetOrDns = /unable to resolve|unknownhost|no address|failed to fetch|failed to connect|network|econn|enotfound|eai_again|timeout|500|502|503|504/i.test(errText);
         const baseBackoff = isRateLimit ? 1200 : isNetOrDns ? 900 : 350;
         const delayMs = Math.min(8000, Math.max(adaptive.cooldownUntil - Date.now(), baseBackoff * Math.pow(2, att)));
         await new Promise((r) => setTimeout(r, delayMs));
@@ -5257,16 +5201,21 @@ export async function fetchStalkerVodAndSeriesCatalog(
       zeroIndexProbedTypes.add(indexKey);
       pZeroFallbackRequestsCount++;
       await waitWhileStalkerPaused(signal);
+      const zeroGuard = probeSignalFactory ? probeSignalFactory(0) : null;
       const zeroRes = await stalkerRequest(
         portalUrl,
         macAddress,
         { ...baseQuery, p: '0' },
-        token,
-        signal
-      ).catch((err: any) => {
-        if (err?.name === 'AbortError' || signal?.aborted) throw err;
-        return null;
-      });
+        getFreshToken(),
+        zeroGuard ? zeroGuard.reqSignal : signal
+      )
+        .catch((err: any) => {
+          if (signal?.aborted || (err?.name === 'AbortError' && !zeroGuard?.reqSignal?.aborted)) throw err;
+          return null;
+        })
+        .finally(() => {
+          zeroGuard?.cleanup();
+        });
       const zeroParsed = zeroRes ? extractStalkerList(zeroRes) : null;
       markPageParsed(reqType, zeroParsed);
       if (zeroParsed && zeroParsed.items.length > 0) {
@@ -5301,13 +5250,21 @@ export async function fetchStalkerVodAndSeriesCatalog(
 
     if (firstParsed.items.length === 0 && firstParsed.rawTotalItems > 0) {
       await new Promise((r) => setTimeout(r, 250));
+      const retryGuard = probeSignalFactory ? probeSignalFactory(actualStartPage) : null;
       const retryRes = await stalkerRequest(
         portalUrl,
         macAddress,
         { ...baseQuery, p: String(actualStartPage) },
-        token,
-        signal
-      ).catch(() => null);
+        getFreshToken(),
+        retryGuard ? retryGuard.reqSignal : signal
+      )
+        .catch((err: any) => {
+          if (signal?.aborted || (err?.name === 'AbortError' && !retryGuard?.reqSignal?.aborted)) throw err;
+          return null;
+        })
+        .finally(() => {
+          retryGuard?.cleanup();
+        });
       const retryParsed = retryRes ? extractStalkerList(retryRes) : null;
       markPageParsed(reqType, retryParsed);
       if (retryParsed && retryParsed.items.length > 0) {
@@ -5356,197 +5313,1159 @@ export async function fetchStalkerVodAndSeriesCatalog(
     };
   };
 
-  // Helper: single Bulk Probe per media section (`category='*', genre='*'`);
-  // relied upon ONLY if coverage, envelope, total count, and category checks all prove 100% completeness.
-  const runBulkProbeOnce = async (
-    section: 'movie' | 'series',
-    reqType: 'vod' | 'series',
-    categories: StalkerCategoryItem[]
-  ): Promise<{ complete: boolean; firstPageSig: string; rejectReason: string | null }> => {
-    const bulkStartPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const bulkStartReqs = perfCollector.totalHttpRequests;
-    const failBulk = (reason: string): { complete: boolean; firstPageSig: string; rejectReason: string } => {
-      const wastedReqs = perfCollector.totalHttpRequests - bulkStartReqs;
-      const wastedMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - bulkStartPerf);
-      if (section === 'movie') {
-        phase1VodRejectReason = reason;
-        phase1VodWastedRequests = wastedReqs;
-        phase1VodWastedMs = wastedMs;
-      } else {
-        phase1SeriesRejectReason = reason;
-        phase1SeriesWastedRequests = wastedReqs;
-        phase1SeriesWastedMs = wastedMs;
-      }
-      return { complete: false, firstPageSig: section === 'movie' ? wildcardFirstSigVod : wildcardFirstSigSeries, rejectReason: reason };
+  // Per-section genre param discovery shared safely across concurrent category probes
+  const sectionGenreDiscovery = {
+    movie: {
+      useGenreParam: Boolean(resumeState?.vod?.useGenreParam),
+      categoryFilterConfirmed: Boolean(resumeState?.vod?.useGenreParam),
+      genreProbeCount: 0
+    },
+    series: {
+      useGenreParam: Boolean(resumeState?.series?.useGenreParam),
+      categoryFilterConfirmed: Boolean(resumeState?.series?.useGenreParam),
+      genreProbeCount: 0
+    }
+  };
+
+  // Unified Dynamic Shared Worker Pool:
+  // Supports dynamic task injection (`probe_cat` & `fetch_page`), fair-share balancing between Movies & Series,
+  // zero blocking cooldowns while holding worker slots, deduplicated dispatch keys, and abort-safe wakeup.
+  const runDynamicSharedPool = async (
+    seedFn: (api: {
+      enqueueTasks: (tasks: SharedPoolPageTask[], front?: boolean) => void;
+      clearQueryKey: (task: SharedPoolPageTask) => void;
+      hasSectionWork: (sec: 'movie' | 'series') => boolean;
+      emitTelemetryNow: () => void;
+      createTaskSignal: (section: 'movie' | 'series', categoryId: string, page: number, hardTimeoutMs?: number) => { reqSignal: AbortSignal; cleanup: () => void };
+    }) => Promise<void>
+  ) => {
+    const readyQueue: SharedPoolPageTask[] = [];
+    const delayedQueue: SharedPoolPageTask[] = [];
+    const activeCatCounts = new Map<string, number>();
+    const activeSectionCounts = { movie: 0, series: 0 };
+    let activeGlobalCount = 0;
+    let activeDistinctCategories = 0;
+    let openProducers = 1; // initial seedFn counts as 1 producer until it resolves
+
+    const waiters = new Set<() => void>();
+    const activeInFlightReqs = new Map<
+      string,
+      { startedAt: number; section: 'movie' | 'series'; categoryId: string; page: number; controller: AbortController }
+    >();
+    let lastWatchdogActionAt = 0;
+
+    const createTaskSignal = (
+      section: 'movie' | 'series',
+      categoryId: string,
+      page: number,
+      hardTimeoutMs = 25000
+    ): { reqSignal: AbortSignal; cleanup: () => void } => {
+      const ctrl = new AbortController();
+      const key = `${section}:${categoryId}:${page}:${Math.random().toString(36).slice(2, 7)}`;
+      const onOuterAbort = () => ctrl.abort();
+      if (signal?.aborted) ctrl.abort();
+      else signal?.addEventListener('abort', onOuterAbort, { once: true });
+      const timer = setTimeout(() => {
+        if (!signal?.aborted) ctrl.abort();
+      }, hardTimeoutMs);
+      activeInFlightReqs.set(key, { startedAt: Date.now(), section, categoryId, page, controller: ctrl });
+      return {
+        reqSignal: ctrl.signal,
+        cleanup: () => {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', onOuterAbort);
+          activeInFlightReqs.delete(key);
+        }
+      };
     };
 
-    const baseQuery = buildOrderedCategoryQuery(reqType, '*', false);
-    const first = await probeFirstPage(reqType, baseQuery);
-    const firstSig = first.items.length > 0 ? pageQuickSignature(first.items) : '';
-    if (section === 'movie') wildcardFirstSigVod = firstSig;
-    else wildcardFirstSigSeries = firstSig;
+    const computeSectionSnapshot = (sec: 'movie' | 'series'): StalkerSectionLivePageStats => {
+      const prefix = sec === 'movie' ? 'vod:' : 'series:';
+      let failed = 0;
+      for (const fk of failedPageKeys) {
+        if (fk.startsWith(prefix)) failed++;
+      }
+      let retrying = 0;
+      for (const dt of delayedQueue) {
+        if (dt.section === sec) retrying++;
+      }
+      let queuedOrActive = activeSectionCounts[sec];
+      for (const rt of readyQueue) {
+        if (rt.section === sec) queuedOrActive++;
+      }
+      let knownTotal = 0;
+      const catPrefix = `${sec}:`;
+      for (const [k, v] of knownPagesByCatKey.entries()) {
+        if (k.startsWith(catPrefix)) knownTotal += v;
+      }
+      const completed = sectionSucceededPageKeys[sec].size;
+      const isDone = sec === 'movie' ? vodComplete : seriesComplete;
+      const effectiveTotal = Math.max(knownTotal, completed + failed + retrying + queuedOrActive);
+      const remaining = isDone
+        ? 0
+        : Math.max(queuedOrActive, Math.max(0, effectiveTotal - completed - failed - retrying));
+      return {
+        startedAt: sectionStartedAt[sec],
+        endedAt: sectionEndedAt[sec],
+        completed: isDone,
+        completedPages: completed,
+        remainingPages: remaining,
+        failedPages: failed,
+        retryingPages: retrying,
+        totalKnownPages: effectiveTotal
+      };
+    };
 
-    if (!first.ok || !first.envelopeValid || first.items.length === 0) {
-      return failBulk(!first.ok || !first.envelopeValid ? 'page1_failed_or_invalid_envelope' : 'page1_empty');
-    }
+    const emitTelemetrySnapshot = (force = false) => {
+      if (!options.onTelemetry) return;
+      const now = Date.now();
+      if (!force && now - lastTelemetryEmitAt < 350) return;
+      lastTelemetryEmitAt = now;
+      try {
+        options.onTelemetry({
+          movie: computeSectionSnapshot('movie'),
+          series: computeSectionSnapshot('series'),
+          watchdog: latestWatchdogDiag
+        });
+      } catch {}
+    };
 
-    // Fast completeness pre-check on Bulk Probe page 1:
-    // If portal strips category_id in wildcard items while categories exist, don't waste hundreds of requests!
-    if (categories.length > 0) {
-      const catMapRef = section === 'movie' ? vodCatMap : seriesCatMap;
-      let missingCatCount = 0;
-      for (const it of first.items) {
-        const cid = String(it?.category_id ?? it?.cat_genre_id_1 ?? it?.genre_id_1 ?? it?.genre_id ?? '').trim();
-        if (!cid || cid === '*' || (cid === '0' && !catMapRef.has('0')) || !catMapRef.has(cid)) {
-          missingCatCount++;
+    const updatePendingMetric = () => {
+      pendingTaskCount = readyQueue.length + delayedQueue.length;
+    };
+
+    const notifyScheduler = () => {
+      updatePendingMetric();
+      emitTelemetrySnapshot(false);
+      if (waiters.size === 0) return;
+      const list = Array.from(waiters);
+      waiters.clear();
+      for (const fn of list) {
+        try { fn(); } catch {}
+      }
+    };
+
+    const makeFetchQueryKey = (task: SharedPoolPageTask): string => {
+      const apiPage = task.logicalPage + task.pageOffset;
+      return `${task.reqType}|${task.categoryId}|g=${task.useGenreParam ? 1 : 0}|fb=${task.inVodFallback ? 1 : 0}|p=${apiPage}`;
+    };
+
+    const makeProbeKey = (task: SharedPoolPageTask): string =>
+      `probe|${task.section}|${task.reqType}|${task.categoryId}|fb=${task.inVodFallback ? 1 : 0}`;
+
+    const clearQueryKey = (task: SharedPoolPageTask) => {
+      if (task.taskKind === 'probe_cat') {
+        dispatchedProbeKeys.delete(makeProbeKey(task));
+      } else {
+        dispatchedQueryKeys.delete(makeFetchQueryKey(task));
+      }
+    };
+
+    const enqueueTasks = (tasks: SharedPoolPageTask[], front = false) => {
+      if (!tasks || tasks.length === 0) return;
+      let added = 0;
+      for (const t of tasks) {
+        if (abortedCats.has(t.categoryKey)) continue;
+        if (t.taskKind === 'probe_cat') {
+          const pKey = makeProbeKey(t);
+          if (t.attempt === 0 && dispatchedProbeKeys.has(pKey)) {
+            duplicateRequestsSkipped++;
+            continue;
+          }
+          dispatchedProbeKeys.add(pKey);
+        } else {
+          const qKey = makeFetchQueryKey(t);
+          if (t.attempt === 0 && dispatchedQueryKeys.has(qKey)) {
+            duplicateRequestsSkipped++;
+            continue;
+          }
+          dispatchedQueryKeys.add(qKey);
+        }
+        if (front) readyQueue.unshift(t);
+        else readyQueue.push(t);
+        added++;
+      }
+      if (added > 0) notifyScheduler();
+    };
+
+    const purgeAbortedQueues = () => {
+      for (let i = readyQueue.length - 1; i >= 0; i--) {
+        if (abortedCats.has(readyQueue[i].categoryKey)) {
+          readyQueue.splice(i, 1);
         }
       }
-      if (missingCatCount > first.items.length * 0.35 && first.expectedPages > 1) {
-        await consumePageItemsSync(section, first.items, {
-          catOrderIdx: 0,
+      for (let i = delayedQueue.length - 1; i >= 0; i--) {
+        if (abortedCats.has(delayedQueue[i].categoryKey)) {
+          delayedQueue.splice(i, 1);
+        }
+      }
+    };
+
+    const promoteDelayed = () => {
+      const now = Date.now();
+      for (let i = delayedQueue.length - 1; i >= 0; i--) {
+        if (delayedQueue[i].nextAttemptAt <= now) {
+          const [t] = delayedQueue.splice(i, 1);
+          if (!abortedCats.has(t.categoryKey)) {
+            readyQueue.push(t);
+          }
+        }
+      }
+    };
+
+    const pickEligibleTask = (): SharedPoolPageTask | null => {
+      promoteDelayed();
+      purgeAbortedQueues();
+      updatePendingMetric();
+
+      if (readyQueue.length === 0) return null;
+      // Check cooldown & global cap BEFORE acquiring any worker or category slot
+      if (Date.now() < adaptive.cooldownUntil) return null;
+      if (activeGlobalCount >= adaptive.currentGlobal) return null;
+
+      // Fair-share worker scheduling between Movies and Series:
+      const movieActive = activeSectionCounts.movie || 0;
+      const seriesActive = activeSectionCounts.series || 0;
+      let hasMovie = false;
+      let hasSeries = false;
+      for (let i = 0; i < readyQueue.length; i++) {
+        if (readyQueue[i].section === 'movie') hasMovie = true;
+        else hasSeries = true;
+        if (hasMovie && hasSeries) break;
+      }
+
+      const preferredSection: 'movie' | 'series' | null =
+        hasMovie && hasSeries
+          ? movieActive <= seriesActive ? 'movie' : 'series'
+          : hasMovie ? 'movie' : hasSeries ? 'series' : null;
+
+      const tryPickForSection = (targetSec: 'movie' | 'series' | null): SharedPoolPageTask | null => {
+        for (let i = 0; i < readyQueue.length; i++) {
+          const cand = readyQueue[i];
+          if (targetSec && cand.section !== targetSec) continue;
+
+          if (cand.isWildcard) {
+            readyQueue.splice(i, 1);
+            return cand;
+          }
+          if (cand.taskKind === 'probe_cat') {
+            // Allow category probes to feed pagination smoothly without starving page fetches
+            const secPageCount = readyQueue.reduce((acc, q) => acc + (q.section === cand.section && q.taskKind !== 'probe_cat' ? 1 : 0), 0);
+            if (activeDistinctCategories < adaptive.currentCategory + 2 || secPageCount < 6) {
+              readyQueue.splice(i, 1);
+              return cand;
+            }
+            continue;
+          }
+          const catActive = activeCatCounts.get(cand.categoryKey) || 0;
+          const perCatOk = catActive < adaptive.currentPerCat;
+          const catCapOk = catActive > 0 || activeDistinctCategories < adaptive.currentCategory;
+          if (perCatOk && catCapOk) {
+            readyQueue.splice(i, 1);
+            return cand;
+          }
+        }
+        return null;
+      };
+
+      if (preferredSection) {
+        const picked = tryPickForSection(preferredSection);
+        if (picked) return picked;
+      }
+      const fallback = tryPickForSection(null);
+      if (fallback) return fallback;
+
+      // Deadlock-breaker: if activeGlobalCount === 0 but readyQueue has tasks blocked only by strict category heuristic, pop index 0!
+      if (activeGlobalCount === 0 && readyQueue.length > 0) {
+        return readyQueue.shift() || null;
+      }
+      return null;
+    };
+
+    const releaseSlots = (catKey: string, sec: 'movie' | 'series') => {
+      activeGlobalCount = Math.max(0, activeGlobalCount - 1);
+      activeSectionCounts[sec] = Math.max(0, activeSectionCounts[sec] - 1);
+      const prev = activeCatCounts.get(catKey) || 0;
+      const next = Math.max(0, prev - 1);
+      if (next === 0) {
+        activeCatCounts.delete(catKey);
+        if (prev > 0) activeDistinctCategories = Math.max(0, activeDistinctCategories - 1);
+      } else {
+        activeCatCounts.set(catKey, next);
+      }
+    };
+
+    const waitForSlotOrTimer = async () => {
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      let earliestWake = 150;
+      const now = Date.now();
+      if (adaptive.cooldownUntil > now) {
+        const cdRem = Math.max(15, adaptive.cooldownUntil - now);
+        if (cdRem < earliestWake) earliestWake = cdRem;
+      }
+      for (const dt of delayedQueue) {
+        const rem = Math.max(10, dt.nextAttemptAt - now);
+        if (rem < earliestWake) earliestWake = rem;
+      }
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        let timerId: ReturnType<typeof setTimeout> | null = null;
+        const cleanup = () => {
+          waiters.delete(onWake);
+          if (timerId) {
+            clearTimeout(timerId);
+            timerId = null;
+          }
+          if (signal) {
+            signal.removeEventListener('abort', onAbort);
+          }
+        };
+        const onWake = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve();
+        };
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new DOMException('Aborted', 'AbortError'));
+        };
+        waiters.add(onWake);
+        if (signal) {
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+        timerId = setTimeout(onWake, earliestWake);
+      });
+    };
+
+    const executeProbeCatTask = async (task: SharedPoolPageTask) => {
+      const sec = task.section;
+      const reqType = task.reqType;
+      const auditMap = sec === 'movie' ? vodAuditMap : seriesAuditMap;
+      const genreState = sectionGenreDiscovery[sec];
+      const effectiveUseGenre = !task.inVodFallback && (task.useGenreParam ?? genreState.useGenreParam);
+      let baseQuery = buildOrderedCategoryQuery(reqType, task.categoryId, effectiveUseGenre);
+
+      const probeGuardFactory = (pageNum: number) => createTaskSignal(sec, task.categoryId, pageNum, 25000);
+      let first = await probeFirstPage(reqType, baseQuery, probeGuardFactory);
+
+      if (!task.inVodFallback && !effectiveUseGenre && first.ok && first.envelopeValid && first.items.length > 0) {
+        genreState.categoryFilterConfirmed = true;
+      }
+
+      if (
+        !task.inVodFallback &&
+        first.ok &&
+        first.envelopeValid &&
+        first.items.length === 0 &&
+        !genreState.useGenreParam &&
+        !genreState.categoryFilterConfirmed &&
+        genreState.genreProbeCount < 2
+      ) {
+        genreState.genreProbeCount++;
+        genreFallbackRequestsCount++;
+        const altQuery = buildOrderedCategoryQuery(reqType, task.categoryId, true);
+        const altFirst = await probeFirstPage(reqType, altQuery, probeGuardFactory);
+        const altSig = altFirst.items.length > 0 ? pageQuickSignature(altFirst.items) : '';
+        const looksUnfiltered = Boolean(task.wildcardSig) && altSig === task.wildcardSig;
+        if (altFirst.ok && altFirst.items.length > 0 && !looksUnfiltered) {
+          first = altFirst;
+          baseQuery = altQuery;
+          genreState.useGenreParam = true;
+          options.onCheckpoint?.({
+            mediaType: sec,
+            categoryId: task.categoryId,
+            useGenreParam: true
+          });
+        } else if (!altFirst.ok || !altFirst.envelopeValid) {
+          first = altFirst;
+        }
+      }
+
+      if (!first.ok || !first.envelopeValid) {
+        const prevStatus = auditMap.get(task.categoryId)?.status;
+        if (task.inVodFallback && prevStatus === 'empty_confirmed' && seriesById.size > 0) {
+          return;
+        }
+        const savedCount = completedCountByCatKey.get(task.categoryKey) || 0;
+        auditMap.set(task.categoryId, {
+          category_id: task.categoryId,
+          category_name: task.categoryName,
+          status: savedCount > 0 ? 'partial' : 'failed',
+          itemsCount: savedCount,
+          failedPages: [first.actualStartPage]
+        });
+        let fSet = failedPagesByCatKey.get(task.categoryKey);
+        if (!fSet) {
+          fSet = new Set<number>();
+          failedPagesByCatKey.set(task.categoryKey, fSet);
+        }
+        fSet.add(first.actualStartPage);
+        failedPageKeys.add(`${reqType}:${task.categoryId}:${first.actualStartPage}`);
+        options.onCheckpoint?.({
+          mediaType: sec,
+          categoryId: task.categoryId,
+          page: first.actualStartPage,
+          pageFailed: true,
+          failedPage: first.actualStartPage,
+          useGenreParam: effectiveUseGenre
+        });
+        return;
+      }
+
+      if (first.items.length === 0) {
+        auditMap.set(task.categoryId, {
+          category_id: task.categoryId,
+          category_name: task.categoryName,
+          status: 'empty_confirmed',
+          itemsCount: 0,
+          failedPages: []
+        });
+        options.onCheckpoint?.({
+          mediaType: sec,
+          categoryId: task.categoryId,
+          totalReported: 0,
+          perPage: first.perPage,
+          startPage: first.actualStartPage,
+          pageOffset: first.pageOffset,
+          expectedPages: 1,
+          categoryCompleted: true,
+          emptyConfirmed: true,
+          pageSaved: true
+        });
+        return;
+      }
+
+      const completedPageSet = task.completedPageSet || new Set<number>();
+      let catMatched = 0;
+
+      // Mark page 1 & optional prefetched page 2 in dispatchedQueryKeys so workers never duplicate them
+      dispatchedQueryKeys.add(`${reqType}|${task.categoryId}|g=${effectiveUseGenre || genreState.useGenreParam ? 1 : 0}|fb=${task.inVodFallback ? 1 : 0}|p=${1 + first.pageOffset}`);
+      if (first.preFetchedLogicalPage2) {
+        dispatchedQueryKeys.add(`${reqType}|${task.categoryId}|g=${effectiveUseGenre || genreState.useGenreParam ? 1 : 0}|fb=${task.inVodFallback ? 1 : 0}|p=${2 + first.pageOffset}`);
+      }
+
+      const firstSig = pageQuickSignature(first.items);
+
+      if (!completedPageSet.has(1)) {
+        catMatched += await consumePageItemsSync(sec, first.items, {
+          fallbackCatId: task.categoryId,
+          catOrderIdx: task.catOrderIdx,
           logicalPage: 1,
           perPage: first.perPage,
           totalExpected: first.totalReported,
-          deferUncatInWildcard: true
+          onlySeriesFlag: task.onlySeriesFlag,
+          inVodFallback: task.inVodFallback,
+          recordPageCheckpoint: false
         });
-        return failBulk(`missing_category_id_on_page1(${missingCatCount}/${first.items.length})`);
-      }
-    }
-
-    await consumePageItemsSync(section, first.items, {
-      catOrderIdx: 0,
-      logicalPage: 1,
-      perPage: first.perPage,
-      totalExpected: first.totalReported,
-      deferUncatInWildcard: categories.length > 0
-    });
-    if (first.preFetchedLogicalPage2) {
-      await consumePageItemsSync(section, first.preFetchedLogicalPage2, {
-        catOrderIdx: 0,
-        logicalPage: 2,
-        perPage: first.perPage,
-        totalExpected: first.totalReported,
-        deferUncatInWildcard: categories.length > 0
-      });
-    }
-
-    if (first.expectedPages > 1) {
-      const wildcardTasks: SharedPoolPageTask[] = [];
-      const startFrom = first.preFetchedLogicalPage2 ? 3 : 2;
-      for (let p = startFrom; p <= first.expectedPages; p++) {
-        wildcardTasks.push({
-          taskId: `wc:${section}:${p}`,
-          section,
-          categoryKey: `${section}:*`,
-          categoryId: '*',
-          categoryName: '*',
-          catOrderIdx: 0,
-          reqType,
-          baseQuery,
-          logicalPage: p,
-          pageOffset: first.pageOffset,
-          perPage: first.perPage,
-          hasReliableTotal: first.hasReliableTotal,
-          minExpectedPagesFromFirstCount: first.minExpectedPagesFromFirstCount,
-          expectedPages: first.expectedPages,
+        succeededPagesCount++;
+        recordRealProgress(sec, `${task.categoryId}:1`);
+        failedPageKeys.delete(`${reqType}:${task.categoryId}:1`);
+        lastProcessedPage = { mediaType: reqType, categoryId: task.categoryId, page: 1 };
+        options.onCheckpoint?.({
+          mediaType: sec,
+          categoryId: task.categoryId,
+          page: 1,
           totalReported: first.totalReported,
+          perPage: first.perPage,
+          startPage: first.actualStartPage,
+          expectedPages: first.expectedPages,
+          pageOffset: first.pageOffset,
           firstPageSignature: firstSig,
-          onlySeriesFlag: false,
-          inVodFallback: false,
-          attempt: 0,
-          maxAttempts: 6,
-          nextAttemptAt: 0,
-          isWildcard: true
+          useGenreParam: effectiveUseGenre || genreState.useGenreParam,
+          pageSaved: true
         });
       }
-      const { failedPagesByCatKey, abortedCats } = await runSharedTaskPool(wildcardTasks);
-      const wcFailed = failedPagesByCatKey.get(`${section}:*`);
-      if ((wcFailed && wcFailed.size > 0) || abortedCats.has(`${section}:*`)) {
-        return failBulk(`wildcard_pool_failed(failed=${wcFailed?.size || 0}, aborted=${abortedCats.has(`${section}:*`)})`);
-      }
-    } else if (!first.hasReliableTotal && first.items.length > 0) {
-      // Unknown total multi-page portals need category-verified probe or open-ended paging -> fall back to categories
-      if (categories.length > 0) {
-        return failBulk('unknown_total_multipage_portal');
-      }
-    }
 
-    const totalUnique =
-      section === 'movie'
-        ? moviesById.size + hybridById.size + pendingUncatMovies.size + pendingUncatHybrid.size
-        : seriesById.size + pendingUncatSeries.size;
-    const uncatCount =
-      section === 'movie' ? pendingUncatMovies.size + pendingUncatHybrid.size : pendingUncatSeries.size;
-    const populatedCount =
-      section === 'movie' ? vodPopulatedCatIds.size : seriesPopulatedCatIds.size;
-
-    const reportedEnough =
-      first.hasReliableTotal &&
-      first.totalReported > 0 &&
-      totalUnique >= Math.floor(first.totalReported * 0.98);
-    const categoryCoverageOk =
-      categories.length === 0 ||
-      (uncatCount <= totalUnique * 0.25 && populatedCount >= Math.floor(categories.length * 0.85));
-
-    if (!reportedEnough || !categoryCoverageOk || totalUnique === 0) {
-      return failBulk(
-        !reportedEnough
-          ? `unique_below_reported(unique=${totalUnique}, reported=${first.totalReported})`
-          : !categoryCoverageOk
-            ? `category_coverage_low(populated=${populatedCount}/${categories.length}, uncat=${uncatCount})`
-            : 'zero_unique_items'
+      knownPagesByCatKey.set(
+        task.categoryKey,
+        Math.max(knownPagesByCatKey.get(task.categoryKey) || 1, first.hasReliableTotal ? first.expectedPages : 1)
       );
-    }
 
-    // Double-check unpopulated categories if any exist (and cache Page-1 results for reuse if fallback occurs!)
-    if (categories.length > 0) {
-      const populatedSet = section === 'movie' ? vodPopulatedCatIds : seriesPopulatedCatIds;
-      const unpopulated = categories.filter((c) => !populatedSet.has(c.category_id));
-      let hiddenNonEmpty = false;
-      if (unpopulated.length > 0) {
-        await runTimedPhase(`phase1_unpopulated_${section}`, 'parallel', async () => {
-          await runWithConcurrency(
-            unpopulated,
-            Math.min(6, adaptive.currentGlobal || adaptive.baseGlobal),
-            async (cat) => {
-              const probe = await probeFirstPage(reqType, buildOrderedCategoryQuery(reqType, cat.category_id, false));
-              prefetchedCatFirstPage.set(`${section}:${reqType}:${cat.category_id}`, probe);
-              if (probe.ok && probe.items.length > 0) {
-                hiddenNonEmpty = true;
-              }
-            },
-            signal,
-            true
-          );
-        }, () => `checked=${unpopulated.length}, hiddenNonEmpty=${hiddenNonEmpty}`);
+      if (first.preFetchedLogicalPage2 && !completedPageSet.has(2)) {
+        catMatched += await consumePageItemsSync(sec, first.preFetchedLogicalPage2, {
+          fallbackCatId: task.categoryId,
+          catOrderIdx: task.catOrderIdx,
+          logicalPage: 2,
+          perPage: first.perPage,
+          totalExpected: first.totalReported,
+          onlySeriesFlag: task.onlySeriesFlag,
+          inVodFallback: task.inVodFallback,
+          recordPageCheckpoint: false
+        });
+        succeededPagesCount++;
+        recordRealProgress(sec, `${task.categoryId}:2`);
+        failedPageKeys.delete(`${reqType}:${task.categoryId}:2`);
+        lastProcessedPage = { mediaType: reqType, categoryId: task.categoryId, page: 2 };
+        options.onCheckpoint?.({
+          mediaType: sec,
+          categoryId: task.categoryId,
+          page: 2,
+          totalReported: first.totalReported,
+          perPage: first.perPage,
+          expectedPages: first.expectedPages,
+          pageOffset: first.pageOffset,
+          pageSaved: true
+        });
       }
-      if (hiddenNonEmpty) {
-        return failBulk(`hidden_non_empty_unpopulated_categories(checked=${unpopulated.length})`);
+
+      completedCountByCatKey.set(
+        task.categoryKey,
+        (completedCountByCatKey.get(task.categoryKey) || 0) + catMatched
+      );
+      expectedCountsByCatKey.set(task.categoryKey, Math.max(first.totalReported, catMatched));
+
+      const startFrom = first.preFetchedLogicalPage2 ? 3 : 2;
+      const followUpTasks: SharedPoolPageTask[] = [];
+      const usedGenreFinal = effectiveUseGenre || genreState.useGenreParam;
+
+      if (first.hasReliableTotal && first.expectedPages > 1) {
+        for (let p = startFrom; p <= first.expectedPages; p++) {
+          if (completedPageSet.has(p)) continue;
+          followUpTasks.push({
+            taskKind: 'fetch_page',
+            taskId: `${task.categoryKey}:${p}`,
+            section: sec,
+            categoryKey: task.categoryKey,
+            categoryId: task.categoryId,
+            categoryName: task.categoryName,
+            catOrderIdx: task.catOrderIdx,
+            reqType,
+            baseQuery,
+            logicalPage: p,
+            pageOffset: first.pageOffset,
+            perPage: first.perPage,
+            hasReliableTotal: true,
+            minExpectedPagesFromFirstCount: first.minExpectedPagesFromFirstCount,
+            expectedPages: first.expectedPages,
+            totalReported: first.totalReported,
+            firstPageSignature: firstSig,
+            onlySeriesFlag: task.onlySeriesFlag,
+            inVodFallback: task.inVodFallback,
+            useGenreParam: usedGenreFinal,
+            attempt: 0,
+            maxAttempts: 6,
+            nextAttemptAt: 0
+          });
+        }
+      } else if (!first.hasReliableTotal && first.items.length >= Math.max(10, Math.floor(first.perPage * 0.8))) {
+        // Portal omitted `total_items`, yet returned a full page: probe next page iteratively!
+        let nextP = startFrom;
+        while (completedPageSet.has(nextP) && nextP < 500) nextP++;
+        if (nextP <= 500) {
+          followUpTasks.push({
+            taskKind: 'fetch_page',
+            taskId: `${task.categoryKey}:${nextP}`,
+            section: sec,
+            categoryKey: task.categoryKey,
+            categoryId: task.categoryId,
+            categoryName: task.categoryName,
+            catOrderIdx: task.catOrderIdx,
+            reqType,
+            baseQuery,
+            logicalPage: nextP,
+            pageOffset: first.pageOffset,
+            perPage: first.perPage,
+            hasReliableTotal: false,
+            minExpectedPagesFromFirstCount: 1,
+            expectedPages: nextP,
+            totalReported: first.totalReported,
+            firstPageSignature: firstSig,
+            onlySeriesFlag: task.onlySeriesFlag,
+            inVodFallback: task.inVodFallback,
+            useGenreParam: usedGenreFinal,
+            attempt: 0,
+            maxAttempts: 5,
+            nextAttemptAt: 0
+          });
+        }
       }
-      const targetAudit = section === 'movie' ? vodAuditMap : seriesAuditMap;
-      for (const c of categories) {
-        targetAudit.set(c.category_id, {
-          category_id: c.category_id,
-          category_name: c.category_name,
-          status: 'complete',
-          itemsCount: populatedSet.has(c.category_id) ? 1 : 0,
+
+      if (followUpTasks.length > 0) {
+        auditMap.set(task.categoryId, {
+          category_id: task.categoryId,
+          category_name: task.categoryName,
+          status: 'partial',
+          itemsCount: Math.max(catMatched, completedCountByCatKey.get(task.categoryKey) || 0),
           failedPages: []
         });
+        enqueueTasks(followUpTasks);
+      } else {
+        const finalCount = Math.max(first.totalReported, completedCountByCatKey.get(task.categoryKey) || 0);
+        auditMap.set(task.categoryId, {
+          category_id: task.categoryId,
+          category_name: task.categoryName,
+          status: 'complete',
+          itemsCount: finalCount,
+          failedPages: []
+        });
+        options.onCheckpoint?.({
+          mediaType: sec,
+          categoryId: task.categoryId,
+          totalReported: first.totalReported,
+          perPage: first.perPage,
+          startPage: first.actualStartPage,
+          pageOffset: first.pageOffset,
+          expectedPages: first.expectedPages,
+          categoryCompleted: true
+        });
+      }
+    };
+
+    const workerCount = adaptive.baseGlobal;
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (true) {
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        await waitWhileStalkerPaused(signal);
+
+        const task = pickEligibleTask();
+        if (!task) {
+          const allEmpty =
+            readyQueue.length === 0 &&
+            delayedQueue.length === 0 &&
+            activeGlobalCount === 0 &&
+            openProducers === 0;
+          if (allEmpty) break;
+          await waitForSlotOrTimer();
+          continue;
+        }
+
+        activeGlobalCount++;
+        activeSectionCounts[task.section]++;
+        activeWorkersCount = activeGlobalCount;
+        if (activeWorkersCount > peakWorkersCount) peakWorkersCount = activeWorkersCount;
+        const prevCatActive = activeCatCounts.get(task.categoryKey) || 0;
+        activeCatCounts.set(task.categoryKey, prevCatActive + 1);
+        if (prevCatActive === 0) activeDistinctCategories++;
+
+        try {
+          if (task.taskKind === 'probe_cat') {
+            try {
+              await executeProbeCatTask(task);
+              releaseSlots(task.categoryKey, task.section);
+              activeWorkersCount = activeGlobalCount;
+            } catch (err: any) {
+              releaseSlots(task.categoryKey, task.section);
+              activeWorkersCount = activeGlobalCount;
+              if (err?.name === 'AbortError' || signal?.aborted) {
+                notifyScheduler();
+                throw err;
+              }
+            }
+            notifyScheduler();
+            continue;
+          }
+
+          let requestItems: any[] = [];
+          let requestTotal = task.totalReported;
+          let succeeded = false;
+          let errorMsg = '';
+
+          const reqGuard = createTaskSignal(task.section, task.categoryId, task.logicalPage, 25000);
+          try {
+            if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+            const apiPage = String(task.logicalPage + task.pageOffset);
+            const rawRes = await stalkerRequest(
+              portalUrl,
+              macAddress,
+              { ...task.baseQuery, p: apiPage },
+              getFreshToken(),
+              reqGuard.reqSignal
+            );
+            const parsed = extractStalkerList(rawRes);
+            markPageParsed(task.reqType, parsed);
+            if (!parsed.recognizedEnvelope) {
+              throw new Error('Unrecognized Stalker list response envelope');
+            }
+            if (
+              parsed.items.length === 0 &&
+              task.hasReliableTotal &&
+              task.logicalPage < task.minExpectedPagesFromFirstCount
+            ) {
+              throw new Error('Transient empty page inside reported range');
+            }
+            requestItems = parsed.items;
+            if (parsed.hasTotalItems && parsed.rawTotalItems > requestTotal) {
+              requestTotal = parsed.rawTotalItems;
+            }
+            succeeded = true;
+          } catch (err: any) {
+            if (signal?.aborted) {
+              reqGuard.cleanup();
+              releaseSlots(task.categoryKey, task.section);
+              activeWorkersCount = activeGlobalCount;
+              notifyScheduler();
+              throw err;
+            }
+            if (err?.name === 'AbortError') {
+              errorMsg = 'Request timeout after 25000ms';
+            } else {
+              errorMsg = String(err?.message || 'Request failed');
+            }
+          } finally {
+            reqGuard.cleanup();
+          }
+
+          // Release global & category slots IMMEDIATELY before backoff scheduling or downstream queue ops
+          releaseSlots(task.categoryKey, task.section);
+          activeWorkersCount = activeGlobalCount;
+
+          if (succeeded) {
+            adaptive.onSuccess();
+            succeededPagesCount++;
+            recordRealProgress(task.section, `${task.categoryId}:${task.logicalPage}`);
+            failedPageKeys.delete(`${task.reqType}:${task.categoryId}:${task.logicalPage}`);
+            lastProcessedPage = { mediaType: task.reqType, categoryId: task.categoryId, page: task.logicalPage };
+
+            if (
+              requestItems.length === 0 &&
+              (!task.hasReliableTotal || task.logicalPage > task.minExpectedPagesFromFirstCount)
+            ) {
+              const emptyCnt = (trailingEmptyCounts.get(task.categoryKey) || 0) + 1;
+              trailingEmptyCounts.set(task.categoryKey, emptyCnt);
+              if (!task.hasReliableTotal || emptyCnt >= 2) {
+                abortedCats.add(task.categoryKey);
+              }
+              options.onCheckpoint?.({
+                mediaType: task.section,
+                categoryId: task.categoryId,
+                page: task.logicalPage,
+                totalReported: requestTotal,
+                perPage: task.perPage,
+                expectedPages: task.expectedPages,
+                pageSaved: true
+              });
+              notifyScheduler();
+              continue;
+            }
+
+            if (
+              requestItems.length > 0 &&
+              task.logicalPage <= 4 &&
+              task.firstPageSignature &&
+              pageQuickSignature(requestItems) === task.firstPageSignature
+            ) {
+              const dupCnt = (duplicateFirstCounts.get(task.categoryKey) || 0) + 1;
+              duplicateFirstCounts.set(task.categoryKey, dupCnt);
+              if (dupCnt >= 3) {
+                abortedCats.add(task.categoryKey);
+              }
+              notifyScheduler();
+              continue;
+            }
+
+            trailingEmptyCounts.delete(task.categoryKey);
+            if (requestItems.length > 0) {
+              const matched = await consumePageItemsSync(task.section, requestItems, {
+                fallbackCatId: task.isWildcard ? undefined : task.categoryId,
+                catOrderIdx: task.catOrderIdx,
+                logicalPage: task.logicalPage,
+                perPage: task.perPage,
+                totalExpected: requestTotal,
+                deferUncatInWildcard: Boolean(task.isWildcard && (task.section === 'movie' ? vodCategories.length > 0 : seriesCategories.length > 0)),
+                onlySeriesFlag: task.onlySeriesFlag,
+                inVodFallback: task.inVodFallback,
+                recordPageCheckpoint: false
+              });
+              completedCountByCatKey.set(
+                task.categoryKey,
+                (completedCountByCatKey.get(task.categoryKey) || 0) + matched
+              );
+
+              // Iterative next-page enqueue when portal omits total_items
+              if (
+                !task.hasReliableTotal &&
+                !task.retryOnly &&
+                !abortedCats.has(task.categoryKey) &&
+                requestItems.length >= Math.max(10, Math.floor(task.perPage * 0.8)) &&
+                task.logicalPage < 500
+              ) {
+                knownPagesByCatKey.set(task.categoryKey, Math.max(knownPagesByCatKey.get(task.categoryKey) || 1, task.logicalPage + 1));
+                enqueueTasks([{
+                  ...task,
+                  taskKind: 'fetch_page',
+                  taskId: `${task.categoryKey}:${task.logicalPage + 1}`,
+                  logicalPage: task.logicalPage + 1,
+                  expectedPages: Math.max(task.expectedPages, task.logicalPage + 1),
+                  attempt: 0,
+                  nextAttemptAt: 0
+                }]);
+              }
+            }
+
+            options.onCheckpoint?.({
+              mediaType: task.section,
+              categoryId: task.categoryId,
+              page: task.logicalPage,
+              totalReported: requestTotal,
+              perPage: task.perPage,
+              expectedPages: task.expectedPages,
+              pageOffset: task.pageOffset,
+              pageSaved: true
+            });
+          } else {
+            const isRateLimit = adaptive.onError(errorMsg);
+            const isNetworkOrDns = /unable to resolve|unknownhost|no address|failed to fetch|failed to connect|network|econn|enotfound|eai_again|err_name_not_resolved|timeout|500|502|503|504/i.test(errorMsg);
+            if (adaptive.currentGlobal < minAdaptiveGlobal) {
+              minAdaptiveGlobal = adaptive.currentGlobal;
+            }
+            if (task.attempt + 1 < task.maxAttempts && !abortedCats.has(task.categoryKey)) {
+              totalRetriesCount++;
+              const baseDelay = isRateLimit ? 1400 : isNetworkOrDns ? 1000 : 350;
+              const delayMs = Math.min(
+                14000,
+                baseDelay * Math.pow(2, Math.min(task.attempt, 4)) + Math.floor(Math.random() * 250)
+              );
+              task.attempt += 1;
+              task.nextAttemptAt = Date.now() + delayMs;
+              delayedQueue.push(task);
+            } else {
+              let fSet = failedPagesByCatKey.get(task.categoryKey);
+              if (!fSet) {
+                fSet = new Set<number>();
+                failedPagesByCatKey.set(task.categoryKey, fSet);
+              }
+              fSet.add(task.logicalPage);
+              failedPageKeys.add(`${task.reqType}:${task.categoryId}:${task.logicalPage}`);
+              lastProcessedPage = { mediaType: task.reqType, categoryId: task.categoryId, page: task.logicalPage };
+              options.onCheckpoint?.({
+                mediaType: task.section,
+                categoryId: task.categoryId,
+                page: task.logicalPage,
+                pageFailed: true,
+                failedPage: task.logicalPage,
+                totalReported: requestTotal,
+                perPage: task.perPage,
+                expectedPages: task.expectedPages,
+                pageOffset: task.pageOffset
+              });
+            }
+          }
+
+          notifyScheduler();
+        } catch (unexpectedWorkerErr: any) {
+          if (unexpectedWorkerErr?.name === 'AbortError' || signal?.aborted) {
+            throw unexpectedWorkerErr;
+          }
+          // Defensive: never leave a worker slot leaked or crash remaining workers
+          if (activeGlobalCount > 0) {
+            releaseSlots(task.categoryKey, task.section);
+            activeWorkersCount = activeGlobalCount;
+          }
+          notifyScheduler();
+        }
+      }
+    });
+
+    // 60-Second Internal Stall Watchdog: diagnoses true cause before taking surgical non-destructive action
+    const watchdogTimer = setInterval(() => {
+      if (signal?.aborted) return;
+      const now = Date.now();
+      const idleMs = now - lastProgressEpoch;
+      emitTelemetrySnapshot(false);
+      if (idleMs < 60000 || now - lastWatchdogActionAt < 30000) return;
+
+      lastWatchdogActionAt = now;
+      const externalDbPending = options.getExternalBackpressureCount?.() || 0;
+      let oldestReqAge = 0;
+      const stuckReqs: AbortController[] = [];
+      for (const req of activeInFlightReqs.values()) {
+        const age = now - req.startedAt;
+        if (age > oldestReqAge) oldestReqAge = age;
+        if (age >= 24000) stuckReqs.push(req.controller);
+      }
+
+      let diag: StalkerWatchdogDiagnostic;
+      if (stuckReqs.length > 0) {
+        for (const c of stuckReqs) {
+          try { c.abort(); } catch {}
+        }
+        diag = {
+          detectedAt: now,
+          idleMs,
+          reasonCode: 'hanging_request',
+          message: `تم رصد ${stuckReqs.length} طلب معلق تجاوز المهلة، تمت إعادة جدولته دون إيقاف البقية`,
+          actionTaken: 'aborted_stuck_requests_for_retry'
+        };
+      } else if (externalDbPending > 0 || pendingBatchCallbacks > 0) {
+        diag = {
+          detectedAt: now,
+          idleMs,
+          reasonCode: 'db_persistence',
+          message: `بطء في حفظ البيانات محلياً (${externalDbPending} عمليات انتظار)`,
+          actionTaken: 'monitoring_idb_flush_nonblocking'
+        };
+      } else if (activeInFlightReqs.size > 0 && oldestReqAge < 24000) {
+        // Slow server response alone is NOT treated as stall; keep requests running safely
+        diag = {
+          detectedAt: now,
+          idleMs,
+          reasonCode: 'slow_server',
+          message: 'استجابة الخادم بطيئة حالياً ولكن الطلبات ما زالت نشطة',
+          actionTaken: 'kept_active_requests_running'
+        };
+      } else if (delayedQueue.length > 0 && readyQueue.length === 0) {
+        for (const dt of delayedQueue) {
+          if (dt.nextAttemptAt > now + 2000) dt.nextAttemptAt = now + 500;
+        }
+        if (adaptive.cooldownUntil > now + 1500) adaptive.cooldownUntil = now + 200;
+        notifyScheduler();
+        diag = {
+          detectedAt: now,
+          idleMs,
+          reasonCode: 'retry_backoff',
+          message: `${delayedQueue.length} صفحات تنتظر إعادة المحاولة — تم تسريع الجدولة`,
+          actionTaken: 'accelerated_retry_queue_and_woke_workers'
+        };
+      } else if (adaptive.rateLimit429Count > 0 || perfCollector.errorCounts.size > 0) {
+        adaptive.currentGlobal = Math.max(2, Math.floor(adaptive.currentGlobal * 0.5));
+        if (adaptive.cooldownUntil <= now) adaptive.cooldownUntil = 0;
+        notifyScheduler();
+        diag = {
+          detectedAt: now,
+          idleMs,
+          reasonCode: 'connection_issue',
+          message: 'تباطؤ بسبب أخطاء الشبكة أو 429 — تم خفض التوازي مؤقتاً',
+          actionTaken: 'reduced_concurrency_and_woke_workers'
+        };
+      } else {
+        adaptive.cooldownUntil = 0;
+        notifyScheduler();
+        diag = {
+          detectedAt: now,
+          idleMs,
+          reasonCode: 'scheduler_stall',
+          message: 'تم رصد توقف مؤقت في الطابور وتم إيقاظ العمال تلقائياً',
+          actionTaken: 'reset_cooldown_and_woke_scheduler'
+        };
+      }
+
+      latestWatchdogDiag = diag;
+      try { options.onWatchdog?.(diag); } catch {}
+      emitTelemetrySnapshot(true);
+    }, 5000);
+
+    const hasSectionWork = (sec: 'movie' | 'series'): boolean => {
+      if (activeSectionCounts[sec] > 0) return true;
+      for (const rt of readyQueue) {
+        if (rt.section === sec) return true;
+      }
+      for (const dt of delayedQueue) {
+        if (dt.section === sec) return true;
+      }
+      return false;
+    };
+
+    const seedPromise = (async () => {
+      try {
+        await seedFn({
+          enqueueTasks,
+          clearQueryKey,
+          hasSectionWork,
+          emitTelemetryNow: () => emitTelemetrySnapshot(true),
+          createTaskSignal
+        });
+      } finally {
+        openProducers = Math.max(0, openProducers - 1);
+        notifyScheduler();
+      }
+    })();
+
+    try {
+      await Promise.all([seedPromise, ...workers]);
+    } finally {
+      clearInterval(watchdogTimer);
+      activeWorkersCount = 0;
+      updatePendingMetric();
+      emitTelemetrySnapshot(true);
+    }
+  };
+
+  const finalizeAudits = (
+    section: 'movie' | 'series',
+    categories: StalkerCategoryItem[],
+    auditMap: Map<string, StalkerCategoryAudit>
+  ) => {
+    for (const cat of categories) {
+      const key = `${section}:${cat.category_id}`;
+      const prevAudit = auditMap.get(cat.category_id);
+      if (!prevAudit || prevAudit.status === 'complete' || prevAudit.status === 'empty_confirmed') continue;
+      const fSet = failedPagesByCatKey.get(key);
+      const addedCount = completedCountByCatKey.get(key) || 0;
+      const totalCount = Math.max(prevAudit.itemsCount, addedCount);
+      const failedArr = fSet ? Array.from(fSet).sort((a, b) => a - b) : prevAudit.failedPages;
+      const isCatComplete = failedArr.length === 0 && !abortedCats.has(key);
+      auditMap.set(cat.category_id, {
+        category_id: cat.category_id,
+        category_name: cat.category_name,
+        status: isCatComplete ? (totalCount > 0 ? 'complete' : 'empty_confirmed') : (totalCount > 0 ? 'partial' : 'failed'),
+        itemsCount: totalCount,
+        failedPages: failedArr
+      });
+      if (isCatComplete) {
+        options.onCheckpoint?.({
+          mediaType: section,
+          categoryId: cat.category_id,
+          categoryCompleted: true,
+          emptyConfirmed: totalCount === 0
+        });
       }
     }
+  };
 
-    if (options.onCheckpoint) {
-      options.onCheckpoint({
-        mediaType: section,
-        categoryId: '*',
-        wildcardCompleted: true
+  const buildCategoryResumeOrProbeTasks = (
+    section: 'movie' | 'series',
+    reqType: 'vod' | 'series',
+    categories: StalkerCategoryItem[],
+    auditMap: Map<string, StalkerCategoryAudit>,
+    wildcardSig: string,
+    sectionResume?: StalkerCatalogResumeState['vod'] | StalkerCatalogResumeState['series'],
+    forceVodSeriesCheck = false
+  ): SharedPoolPageTask[] => {
+    const out: SharedPoolPageTask[] = [];
+    for (let catOrderIdx = 0; catOrderIdx < categories.length; catOrderIdx++) {
+      const cat = categories[catOrderIdx];
+      const catResume = !forceVodSeriesCheck ? sectionResume?.categories?.[cat.category_id] : undefined;
+      const savedCount = !forceVodSeriesCheck
+        ? (sectionResume?.savedCountByCategory?.[cat.category_id] ?? catResume?.savedCount ?? 0)
+        : 0;
+      const catFailedList = Array.isArray(catResume?.failedPages) ? catResume!.failedPages : [];
+
+      // Skip already verified completed categories (`0` HTTP calls)
+      if (
+        catResume?.completed &&
+        catFailedList.length === 0 &&
+        (catResume.emptyConfirmed || (savedCount > 0 && (!catResume.totalReported || savedCount >= catResume.totalReported)))
+      ) {
+        auditMap.set(cat.category_id, {
+          category_id: cat.category_id,
+          category_name: cat.category_name,
+          status: catResume.emptyConfirmed ? 'empty_confirmed' : 'complete',
+          itemsCount: savedCount,
+          failedPages: []
+        });
+        continue;
+      }
+
+      const catKey = `${section}:${cat.category_id}`;
+      const completedPageSet = new Set<number>(catResume?.completedPages || []);
+      const onlySeriesFlag = forceVodSeriesCheck && vodCategoryIds.has(cat.category_id);
+
+      // Fast direct-page resume when Page 1 metadata was already checkpointed: skip probing Page 1!
+      if (
+        catResume &&
+        catResume.expectedPages &&
+        catResume.expectedPages > 0 &&
+        catResume.perPage &&
+        catResume.perPage > 0 &&
+        typeof catResume.pageOffset === 'number' &&
+        (completedPageSet.size > 0 || catFailedList.length > 0)
+      ) {
+        const useGenre = Boolean(catResume.useGenreParam ?? sectionResume?.useGenreParam);
+        const baseQuery = buildOrderedCategoryQuery(reqType, cat.category_id, useGenre);
+        const targetPages = new Set<number>(catFailedList);
+        if (!options.retryFailedPagesOnly || targetPages.size === 0) {
+          for (let p = 1; p <= catResume.expectedPages; p++) {
+            if (!completedPageSet.has(p)) targetPages.add(p);
+          }
+        }
+        const sortedPages = Array.from(targetPages).sort((a, b) => a - b);
+        if (sortedPages.length === 0) {
+          auditMap.set(cat.category_id, {
+            category_id: cat.category_id,
+            category_name: cat.category_name,
+            status: savedCount > 0 ? 'complete' : 'empty_confirmed',
+            itemsCount: savedCount,
+            failedPages: []
+          });
+          options.onCheckpoint?.({
+            mediaType: section,
+            categoryId: cat.category_id,
+            categoryCompleted: true,
+            emptyConfirmed: savedCount === 0
+          });
+          continue;
+        }
+        auditMap.set(cat.category_id, {
+          category_id: cat.category_id,
+          category_name: cat.category_name,
+          status: 'partial',
+          itemsCount: savedCount,
+          failedPages: []
+        });
+        for (const p of sortedPages) {
+          out.push({
+            taskKind: 'fetch_page',
+            taskId: `${catKey}:${p}`,
+            section,
+            categoryKey: catKey,
+            categoryId: cat.category_id,
+            categoryName: cat.category_name,
+            catOrderIdx,
+            reqType,
+            baseQuery,
+            logicalPage: p,
+            pageOffset: catResume.pageOffset,
+            perPage: catResume.perPage,
+            hasReliableTotal: true,
+            minExpectedPagesFromFirstCount: catResume.expectedPages,
+            expectedPages: catResume.expectedPages,
+            totalReported: catResume.totalReported || savedCount,
+            firstPageSignature: catResume.firstPageSignature || '',
+            onlySeriesFlag,
+            inVodFallback: forceVodSeriesCheck,
+            useGenreParam: useGenre,
+            attempt: 0,
+            maxAttempts: 6,
+            nextAttemptAt: 0,
+            retryOnly: Boolean(options.retryFailedPagesOnly)
+          });
+        }
+        continue;
+      }
+
+      // Otherwise queue a concurrent probe_cat task right inside the unified pool
+      out.push({
+        taskKind: 'probe_cat',
+        taskId: `probe:${catKey}`,
+        section,
+        categoryKey: catKey,
+        categoryId: cat.category_id,
+        categoryName: cat.category_name,
+        catOrderIdx,
+        reqType,
+        baseQuery: buildOrderedCategoryQuery(reqType, cat.category_id, Boolean(catResume?.useGenreParam ?? sectionResume?.useGenreParam)),
+        logicalPage: 1,
+        pageOffset: 0,
+        perPage: 14,
+        hasReliableTotal: false,
+        minExpectedPagesFromFirstCount: 1,
+        expectedPages: 1,
+        totalReported: 0,
+        firstPageSignature: '',
+        onlySeriesFlag,
+        inVodFallback: forceVodSeriesCheck,
+        useGenreParam: Boolean(catResume?.useGenreParam ?? sectionResume?.useGenreParam),
+        completedPageSet,
+        wildcardSig,
+        attempt: 0,
+        maxAttempts: 4,
+        nextAttemptAt: 0,
+        retryOnly: Boolean(options.retryFailedPagesOnly)
       });
     }
-    return { complete: true, firstPageSig: firstSig, rejectReason: null };
+    return out;
   };
 
   let vodComplete = !includeVod || Boolean(resumeState?.vod?.completed);
   let seriesComplete = !includeSeries || Boolean(resumeState?.series?.completed);
+  let vodUsedBulkMode = false;
+  let seriesUsedBulkMode = false;
+  let vodWildcardFailedCount = 0;
+  let seriesWildcardFailedCount = 0;
+
   try {
     const vodHasCategoryResume = Boolean(
       resumeState?.vod?.categories && Object.keys(resumeState.vod.categories).length > 0
@@ -5555,356 +6474,549 @@ export async function fetchStalkerVodAndSeriesCatalog(
       resumeState?.series?.categories && Object.keys(resumeState.series.categories).length > 0
     );
 
-    const expectedCountsByCatKey = new Map<string, number>();
+    await runTimedPhase('unified_parallel_catalog', 'parallel', async () => {
+      const firstProbeRefs: { vod: FirstPageProbeResult | null; series: FirstPageProbeResult | null } = {
+        vod: null,
+        series: null
+      };
 
-    const probeConcurrencyLimit = Math.min(8, Math.max(adaptive.baseCategory, 4));
-    let activeProbeCats = 0;
-    const probeSlotWaiters: Array<() => void> = [];
-    const withSharedCategoryProbeSlot = async <T>(fn: () => Promise<T>): Promise<T> => {
-      while (activeProbeCats >= probeConcurrencyLimit) {
-        await new Promise<void>((r) => probeSlotWaiters.push(r));
-      }
-      activeProbeCats++;
-      try {
-        return await fn();
-      } finally {
-        activeProbeCats = Math.max(0, activeProbeCats - 1);
-        const next = probeSlotWaiters.shift();
-        if (next) next();
-      }
-    };
+      let earlyTimer: ReturnType<typeof setInterval> | null = null;
+      await runDynamicSharedPool(async (pool) => {
+        const prepareSectionSeed = async (
+          section: 'movie' | 'series',
+          reqType: 'vod' | 'series',
+          categories: StalkerCategoryItem[],
+          auditMap: Map<string, StalkerCategoryAudit>,
+          sectionResume: StalkerCatalogResumeState['vod'] | StalkerCatalogResumeState['series'] | undefined,
+          hasCatResume: boolean
+        ) => {
+          if (sectionStartedAt[section] === null) {
+            sectionStartedAt[section] = Date.now();
+          }
+          const completedPagesSet = new Set<number>(
+            sectionResume?.completedPages ? Array.from(sectionResume.completedPages) : []
+          );
+          const failedPagesArr = sectionResume?.failedPages ? Array.from(sectionResume.failedPages) : [];
 
-    const probeSectionCategories = async (
-      section: 'movie' | 'series',
-      reqType: 'vod' | 'series',
-      categories: StalkerCategoryItem[],
-      auditMap: Map<string, StalkerCategoryAudit>,
-      wildcardSig: string,
-      sectionResume: StalkerCatalogResumeState['vod'] | StalkerCatalogResumeState['series'] | undefined,
-      forceVodSeriesCheck: boolean,
-      targetTasks: SharedPoolPageTask[]
-    ) => {
-      if (categories.length === 0) return;
-
-      let useGenreParam = Boolean(sectionResume?.useGenreParam);
-      let categoryFilterConfirmed = false;
-      let genreProbeCount = 0;
-
-      await runWithConcurrency(
-        categories,
-        probeConcurrencyLimit,
-        async (cat, catOrderIdx) => withSharedCategoryProbeSlot(async () => {
-          const catResume = sectionResume?.categories?.[cat.category_id];
-          const savedCount = sectionResume?.savedCountByCategory?.[cat.category_id] ?? catResume?.savedCount ?? 0;
-
+          // Direct wildcard resume if metadata already saved and no category fallback was used
           if (
-            catResume?.completed &&
-            (catResume.emptyConfirmed || (savedCount > 0 && (!catResume.totalReported || savedCount >= catResume.totalReported)))
+            !hasCatResume &&
+            sectionResume &&
+            !sectionResume.wildcardCompleted &&
+            sectionResume.expectedPages &&
+            sectionResume.expectedPages > 1 &&
+            typeof sectionResume.pageOffset === 'number' &&
+            sectionResume.perPage &&
+            (completedPagesSet.size > 0 || failedPagesArr.length > 0)
           ) {
-            auditMap.set(cat.category_id, {
-              category_id: cat.category_id,
-              category_name: cat.category_name,
-              status: catResume.emptyConfirmed ? 'empty_confirmed' : 'complete',
-              itemsCount: savedCount,
-              failedPages: []
-            });
-            return;
-          }
+            if (section === 'movie') vodUsedBulkMode = true;
+            else seriesUsedBulkMode = true;
+            knownPagesByCatKey.set(`${section}:*`, sectionResume.expectedPages);
 
-          const effectiveUseGenre = !forceVodSeriesCheck && (catResume?.useGenreParam ?? useGenreParam);
-          let baseQuery = buildOrderedCategoryQuery(reqType, cat.category_id, effectiveUseGenre);
-          const prefetchKey = `${section}:${reqType}:${cat.category_id}`;
-          const prefetched = !effectiveUseGenre && !forceVodSeriesCheck ? prefetchedCatFirstPage.get(prefetchKey) : undefined;
-          let first = prefetched || await probeFirstPage(reqType, baseQuery);
-          if (prefetched) prefetchedCatFirstPage.delete(prefetchKey);
-
-          if (!forceVodSeriesCheck && !effectiveUseGenre && first.ok && first.envelopeValid && first.items.length > 0) {
-            categoryFilterConfirmed = true;
-          }
-
-          if (
-            !forceVodSeriesCheck &&
-            first.ok &&
-            first.envelopeValid &&
-            first.items.length === 0 &&
-            !useGenreParam &&
-            !categoryFilterConfirmed &&
-            genreProbeCount < 2
-          ) {
-            genreProbeCount++;
-            genreFallbackRequestsCount++;
-            const altQuery = buildOrderedCategoryQuery(reqType, cat.category_id, true);
-            const altFirst = await probeFirstPage(reqType, altQuery);
-            const altSig = altFirst.items.length > 0 ? pageQuickSignature(altFirst.items) : '';
-            const looksUnfiltered = Boolean(wildcardSig) && altSig === wildcardSig;
-            if (altFirst.ok && altFirst.items.length > 0 && !looksUnfiltered) {
-              first = altFirst;
-              baseQuery = altQuery;
-              useGenreParam = true;
-              options.onCheckpoint?.({
-                mediaType: section,
-                categoryId: cat.category_id,
-                useGenreParam: true
-              });
-            } else if (!altFirst.ok || !altFirst.envelopeValid) {
-              first = altFirst;
+            const baseQuery = buildOrderedCategoryQuery(reqType, '*', false);
+            const targetPages = new Set<number>(failedPagesArr);
+            if (!options.retryFailedPagesOnly || targetPages.size === 0) {
+              for (let p = 1; p <= sectionResume.expectedPages; p++) {
+                if (!completedPagesSet.has(p)) targetPages.add(p);
+              }
             }
-          }
-
-          if (!first.ok || !first.envelopeValid) {
-            const prevStatus = auditMap.get(cat.category_id)?.status;
-            if (forceVodSeriesCheck && prevStatus === 'empty_confirmed' && seriesById.size > 0) {
-              return;
-            }
-            auditMap.set(cat.category_id, {
-              category_id: cat.category_id,
-              category_name: cat.category_name,
-              status: savedCount > 0 ? 'partial' : 'failed',
-              itemsCount: savedCount,
-              failedPages: [first.actualStartPage]
-            });
-            return;
-          }
-
-          if (first.items.length === 0) {
-            auditMap.set(cat.category_id, {
-              category_id: cat.category_id,
-              category_name: cat.category_name,
-              status: 'empty_confirmed',
-              itemsCount: 0,
-              failedPages: []
-            });
-            options.onCheckpoint?.({
-              mediaType: section,
-              categoryId: cat.category_id,
-              totalReported: 0,
-              perPage: first.perPage,
-              startPage: first.actualStartPage,
-              expectedPages: 1,
-              categoryCompleted: true,
-              emptyConfirmed: true
-            });
-            return;
-          }
-
-          const inSessionCatCount = !forceVodSeriesCheck
-            ? (section === 'movie'
-                ? (collectedVodByCat.get(cat.category_id) || 0)
-                : (collectedSeriesByCat.get(cat.category_id) || 0))
-            : 0;
-          const totalKnownCount = savedCount + inSessionCatCount;
-          if (totalKnownCount > 0 && first.hasReliableTotal && totalKnownCount >= first.totalReported) {
-            auditMap.set(cat.category_id, {
-              category_id: cat.category_id,
-              category_name: cat.category_name,
-              status: 'complete',
-              itemsCount: totalKnownCount,
-              failedPages: []
-            });
-            options.onCheckpoint?.({
-              mediaType: section,
-              categoryId: cat.category_id,
-              totalReported: first.totalReported,
-              perPage: first.perPage,
-              startPage: first.actualStartPage,
-              expectedPages: first.expectedPages,
-              categoryCompleted: true
-            });
-            return;
-          }
-
-          const catKey = `${section}:${cat.category_id}`;
-          const completedPageSet = new Set<number>(catResume?.completedPages || []);
-          const onlySeriesFlag = forceVodSeriesCheck && vodCategoryIds.has(cat.category_id);
-          let catMatched = 0;
-
-          if (!completedPageSet.has(1)) {
-            catMatched += await consumePageItemsSync(section, first.items, {
-              fallbackCatId: cat.category_id,
-              catOrderIdx,
-              logicalPage: 1,
-              perPage: first.perPage,
-              totalExpected: first.totalReported,
-              onlySeriesFlag,
-              inVodFallback: forceVodSeriesCheck,
-              recordPageCheckpoint: true
-            });
-          }
-
-          if (first.preFetchedLogicalPage2 && !completedPageSet.has(2)) {
-            catMatched += await consumePageItemsSync(section, first.preFetchedLogicalPage2, {
-              fallbackCatId: cat.category_id,
-              catOrderIdx,
-              logicalPage: 2,
-              perPage: first.perPage,
-              totalExpected: first.totalReported,
-              onlySeriesFlag,
-              inVodFallback: forceVodSeriesCheck,
-              recordPageCheckpoint: true
-            });
-          }
-
-          expectedCountsByCatKey.set(catKey, Math.max(first.totalReported, catMatched));
-
-          const startFrom = first.preFetchedLogicalPage2 ? 3 : 2;
-          const firstSig = pageQuickSignature(first.items);
-          let queuedForCat = 0;
-
-          if (first.hasReliableTotal && first.expectedPages > 1) {
-            for (let p = startFrom; p <= first.expectedPages; p++) {
-              if (completedPageSet.has(p)) continue;
-              queuedForCat++;
-              targetTasks.push({
-                taskId: `${catKey}:${p}`,
+            const tasks: SharedPoolPageTask[] = Array.from(targetPages)
+              .sort((a, b) => a - b)
+              .map((p) => ({
+                taskKind: 'fetch_page',
+                taskId: `wc:${section}:${p}`,
                 section,
-                categoryKey: catKey,
-                categoryId: cat.category_id,
-                categoryName: cat.category_name,
-                catOrderIdx,
+                categoryKey: `${section}:*`,
+                categoryId: '*',
+                categoryName: '*',
+                catOrderIdx: 0,
                 reqType,
                 baseQuery,
                 logicalPage: p,
-                pageOffset: first.pageOffset,
-                perPage: first.perPage,
-                hasReliableTotal: first.hasReliableTotal,
-                minExpectedPagesFromFirstCount: first.minExpectedPagesFromFirstCount,
-                expectedPages: first.expectedPages,
-                totalReported: first.totalReported,
-                firstPageSignature: firstSig,
-                onlySeriesFlag,
-                inVodFallback: forceVodSeriesCheck,
+                pageOffset: sectionResume.pageOffset!,
+                perPage: sectionResume.perPage!,
+                hasReliableTotal: true,
+                minExpectedPagesFromFirstCount: sectionResume.expectedPages!,
+                expectedPages: sectionResume.expectedPages!,
+                totalReported: sectionResume.totalReported || 0,
+                firstPageSignature: sectionResume.firstPageSignature || '',
+                onlySeriesFlag: false,
+                inVodFallback: false,
                 attempt: 0,
                 maxAttempts: 6,
-                nextAttemptAt: 0
+                nextAttemptAt: 0,
+                isWildcard: true,
+                retryOnly: Boolean(options.retryFailedPagesOnly)
+              }));
+            pool.enqueueTasks(tasks, true);
+            return;
+          }
+
+          if (!hasCatResume) {
+            const baseQuery = buildOrderedCategoryQuery(reqType, '*', false);
+            const tProbeStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
+            const first = await probeFirstPage(
+              reqType,
+              baseQuery,
+              (p) => pool.createTaskSignal(section, '*', p, 25000)
+            );
+            const firstSig = first.items.length > 0 ? pageQuickSignature(first.items) : '';
+            if (section === 'movie') {
+              wildcardFirstSigVod = firstSig;
+              firstProbeRefs.vod = first;
+            } else {
+              wildcardFirstSigSeries = firstSig;
+              firstProbeRefs.series = first;
+            }
+
+            let rejectReason: string | null = null;
+            if (!first.ok || !first.envelopeValid || first.items.length === 0) {
+              rejectReason = !first.ok || !first.envelopeValid ? 'page1_failed_or_invalid_envelope' : 'page1_empty';
+            } else if (categories.length > 0) {
+              const catMapRef = section === 'movie' ? vodCatMap : seriesCatMap;
+              let missingCatCount = 0;
+              for (const it of first.items) {
+                const cid = String(it?.category_id ?? it?.cat_genre_id_1 ?? it?.genre_id_1 ?? it?.genre_id ?? '').trim();
+                if (!cid || cid === '*' || (cid === '0' && !catMapRef.has('0')) || !catMapRef.has(cid)) {
+                  missingCatCount++;
+                }
+              }
+              if (missingCatCount > first.items.length * 0.35 && first.expectedPages > 1) {
+                rejectReason = `missing_category_id_on_page1(${missingCatCount}/${first.items.length})`;
+                await consumePageItemsSync(section, first.items, {
+                  catOrderIdx: 0,
+                  logicalPage: 1,
+                  perPage: first.perPage,
+                  totalExpected: first.totalReported,
+                  deferUncatInWildcard: true,
+                  recordPageCheckpoint: false
+                });
+              }
+            }
+
+            if (rejectReason) {
+              const wastedMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - tProbeStart);
+              if (section === 'movie') {
+                phase1VodRejectReason = rejectReason;
+                phase1VodWastedRequests = 1;
+                phase1VodWastedMs = wastedMs;
+              } else {
+                phase1SeriesRejectReason = rejectReason;
+                phase1SeriesWastedRequests = 1;
+                phase1SeriesWastedMs = wastedMs;
+              }
+              for (const c of categories) {
+                if (!knownPagesByCatKey.has(`${section}:${c.category_id}`)) {
+                  knownPagesByCatKey.set(`${section}:${c.category_id}`, 1);
+                }
+              }
+              const catTasks = buildCategoryResumeOrProbeTasks(section, reqType, categories, auditMap, firstSig, sectionResume, false);
+              pool.enqueueTasks(catTasks);
+              return;
+            }
+
+            // Bulk wildcard accepted! Feed wildcard pages immediately into live pool
+            if (section === 'movie') vodUsedBulkMode = true;
+            else seriesUsedBulkMode = true;
+            knownPagesByCatKey.set(`${section}:*`, Math.max(1, first.expectedPages));
+
+            dispatchedQueryKeys.add(`${reqType}|*|g=0|fb=0|p=${1 + first.pageOffset}`);
+            if (first.preFetchedLogicalPage2) {
+              dispatchedQueryKeys.add(`${reqType}|*|g=0|fb=0|p=${2 + first.pageOffset}`);
+            }
+
+            if (!completedPagesSet.has(1)) {
+              await consumePageItemsSync(section, first.items, {
+                catOrderIdx: 0,
+                logicalPage: 1,
+                perPage: first.perPage,
+                totalExpected: first.totalReported,
+                deferUncatInWildcard: categories.length > 0,
+                recordPageCheckpoint: false
+              });
+              succeededPagesCount++;
+              recordRealProgress(section, '*:1');
+              lastProcessedPage = { mediaType: reqType, categoryId: '*', page: 1 };
+              options.onCheckpoint?.({
+                mediaType: section,
+                categoryId: '*',
+                page: 1,
+                perPage: first.perPage,
+                totalReported: first.totalReported,
+                expectedPages: first.expectedPages,
+                pageOffset: first.pageOffset,
+                firstPageSignature: firstSig,
+                pageSaved: true
               });
             }
-          }
 
-          if (queuedForCat === 0) {
-            auditMap.set(cat.category_id, {
-              category_id: cat.category_id,
-              category_name: cat.category_name,
-              status: 'complete',
-              itemsCount: Math.max(first.totalReported, catMatched, savedCount),
-              failedPages: []
-            });
-            options.onCheckpoint?.({
-              mediaType: section,
-              categoryId: cat.category_id,
-              totalReported: first.totalReported,
-              perPage: first.perPage,
-              startPage: first.actualStartPage,
-              expectedPages: first.expectedPages,
-              categoryCompleted: true
-            });
+            if (first.preFetchedLogicalPage2 && !completedPagesSet.has(2)) {
+              await consumePageItemsSync(section, first.preFetchedLogicalPage2, {
+                catOrderIdx: 0,
+                logicalPage: 2,
+                perPage: first.perPage,
+                totalExpected: first.totalReported,
+                deferUncatInWildcard: categories.length > 0,
+                recordPageCheckpoint: false
+              });
+              succeededPagesCount++;
+              recordRealProgress(section, '*:2');
+              lastProcessedPage = { mediaType: reqType, categoryId: '*', page: 2 };
+              options.onCheckpoint?.({
+                mediaType: section,
+                categoryId: '*',
+                page: 2,
+                perPage: first.perPage,
+                totalReported: first.totalReported,
+                expectedPages: first.expectedPages,
+                pageOffset: first.pageOffset,
+                pageSaved: true
+              });
+            }
+
+            const wcTasks: SharedPoolPageTask[] = [];
+            const startFrom = first.preFetchedLogicalPage2 ? 3 : 2;
+            if (first.expectedPages > 1) {
+              for (let p = startFrom; p <= first.expectedPages; p++) {
+                if (completedPagesSet.has(p)) continue;
+                wcTasks.push({
+                  taskKind: 'fetch_page',
+                  taskId: `wc:${section}:${p}`,
+                  section,
+                  categoryKey: `${section}:*`,
+                  categoryId: '*',
+                  categoryName: '*',
+                  catOrderIdx: 0,
+                  reqType,
+                  baseQuery,
+                  logicalPage: p,
+                  pageOffset: first.pageOffset,
+                  perPage: first.perPage,
+                  hasReliableTotal: first.hasReliableTotal,
+                  minExpectedPagesFromFirstCount: first.minExpectedPagesFromFirstCount,
+                  expectedPages: first.expectedPages,
+                  totalReported: first.totalReported,
+                  firstPageSignature: firstSig,
+                  onlySeriesFlag: false,
+                  inVodFallback: false,
+                  attempt: 0,
+                  maxAttempts: 6,
+                  nextAttemptAt: 0,
+                  isWildcard: true
+                });
+              }
+            } else if (!first.hasReliableTotal && first.items.length >= Math.max(10, Math.floor(first.perPage * 0.8))) {
+              wcTasks.push({
+                taskKind: 'fetch_page',
+                taskId: `wc:${section}:${startFrom}`,
+                section,
+                categoryKey: `${section}:*`,
+                categoryId: '*',
+                categoryName: '*',
+                catOrderIdx: 0,
+                reqType,
+                baseQuery,
+                logicalPage: startFrom,
+                pageOffset: first.pageOffset,
+                perPage: first.perPage,
+                hasReliableTotal: false,
+                minExpectedPagesFromFirstCount: 1,
+                expectedPages: startFrom,
+                totalReported: first.totalReported,
+                firstPageSignature: firstSig,
+                onlySeriesFlag: false,
+                inVodFallback: false,
+                attempt: 0,
+                maxAttempts: 5,
+                nextAttemptAt: 0,
+                isWildcard: true
+              });
+            }
+            pool.enqueueTasks(wcTasks);
           } else {
-            auditMap.set(cat.category_id, {
-              category_id: cat.category_id,
-              category_name: cat.category_name,
-              status: 'partial',
-              itemsCount: Math.max(catMatched, savedCount),
-              failedPages: []
-            });
+            for (const c of categories) {
+              if (!knownPagesByCatKey.has(`${section}:${c.category_id}`)) {
+                knownPagesByCatKey.set(`${section}:${c.category_id}`, 1);
+              }
+            }
+            const catTasks = buildCategoryResumeOrProbeTasks(
+              section,
+              reqType,
+              categories,
+              auditMap,
+              section === 'movie' ? wildcardFirstSigVod : wildcardFirstSigSeries,
+              sectionResume,
+              false
+            );
+            pool.enqueueTasks(catTasks);
           }
-        }),
-        signal,
-        true
-      );
-    };
+        };
 
-    const finalizeAudits = (
-      section: 'movie' | 'series',
-      categories: StalkerCategoryItem[],
-      auditMap: Map<string, StalkerCategoryAudit>,
-      poolRes: {
-        failedPagesByCatKey: Map<string, Set<number>>;
-        completedCountByCatKey: Map<string, number>;
-        abortedCats: Set<string>;
+        // Start BOTH Movies & Series producers concurrently — workers execute immediately as tasks arrive!
+        const checkSectionEarlyFinish = (sec: 'movie' | 'series') => {
+          const already = sec === 'movie' ? vodComplete : seriesComplete;
+          if (already) return;
+          const prefix = sec === 'movie' ? 'vod:' : 'series:';
+          for (const fk of failedPageKeys) {
+            if (fk.startsWith(prefix)) return;
+          }
+          const cats = sec === 'movie' ? vodCategories : seriesCategories;
+          const auditMap = sec === 'movie' ? vodAuditMap : seriesAuditMap;
+          const usedBulk = sec === 'movie' ? vodUsedBulkMode : seriesUsedBulkMode;
+          const popIds = sec === 'movie' ? vodPopulatedCatIds : seriesPopulatedCatIds;
+          const readyToFreeze =
+            usedBulk
+              ? (cats.length === 0 || cats.every((c) => popIds.has(c.category_id)))
+              : (cats.length === 0 || auditMap.size >= cats.length);
+          if (!readyToFreeze) return;
+
+          if (!usedBulk) finalizeAudits(sec, cats, auditMap);
+          const failedNow = Array.from(auditMap.values()).filter((a) => a.status === 'failed' || a.status === 'partial');
+          if (failedNow.length > 0) return;
+
+          if (sec === 'movie') vodComplete = true;
+          else seriesComplete = true;
+          if (sectionEndedAt[sec] === null) sectionEndedAt[sec] = Date.now();
+          notifySectionCompleteIfVerified(sec, buildSectionCompletenessSnapshot(sec, true));
+        };
+
+        const seedSectionFlags = {
+          movie: !includeVod || vodComplete,
+          series: !includeSeries || seriesComplete
+        };
+        earlyTimer = setInterval(() => {
+          for (const sec of ['movie', 'series'] as const) {
+            if (!seedSectionFlags[sec]) continue;
+            if ((sec === 'movie' && vodComplete) || (sec === 'series' && seriesComplete)) continue;
+            if (pool.hasSectionWork(sec)) continue;
+            checkSectionEarlyFinish(sec);
+            if ((sec === 'movie' && vodComplete) || (sec === 'series' && seriesComplete)) {
+              pool.emitTelemetryNow();
+            }
+          }
+        }, 150);
+
+        await Promise.all([
+          includeVod && !vodComplete
+            ? prepareSectionSeed('movie', 'vod', vodCategories, vodAuditMap, resumeState?.vod, vodHasCategoryResume)
+                .finally(() => { seedSectionFlags.movie = true; })
+            : Promise.resolve(),
+          includeSeries && !seriesComplete
+            ? prepareSectionSeed('series', 'series', seriesCategories, seriesAuditMap, resumeState?.series, seriesHasCategoryResume)
+                .finally(() => { seedSectionFlags.series = true; })
+            : Promise.resolve()
+        ]);
+      }).finally(() => {
+        if (earlyTimer) {
+          clearInterval(earlyTimer);
+          earlyTimer = null;
+        }
+      });
+
+      // Post-drain pass 1: retry any exhausted failed wildcard/category pages ONCE & check unpopulated categories concurrently in one follow-up pool
+      const followUpTasks: SharedPoolPageTask[] = [];
+      let needsSecondPoolPass = false;
+
+      if (includeVod && !vodComplete) {
+        if (vodUsedBulkMode) {
+          const wcFailed = failedPagesByCatKey.get('movie:*');
+          if (wcFailed && wcFailed.size > 0) {
+            const baseQ = buildOrderedCategoryQuery('vod', '*', false);
+            const firstRef = firstProbeRefs.vod;
+            const offset = firstRef?.pageOffset ?? resumeState?.vod?.pageOffset ?? 0;
+            const perP = firstRef?.perPage ?? resumeState?.vod?.perPage ?? 14;
+            const expP = firstRef?.expectedPages ?? resumeState?.vod?.expectedPages ?? 1;
+            const totR = firstRef?.totalReported ?? resumeState?.vod?.totalReported ?? 0;
+            for (const p of Array.from(wcFailed)) {
+              wcFailed.delete(p);
+              const t: SharedPoolPageTask = {
+                taskKind: 'fetch_page',
+                taskId: `retry:movie:${p}`,
+                section: 'movie',
+                categoryKey: 'movie:*',
+                categoryId: '*',
+                categoryName: '*',
+                catOrderIdx: 0,
+                reqType: 'vod',
+                baseQuery: baseQ,
+                logicalPage: p,
+                pageOffset: offset,
+                perPage: perP,
+                hasReliableTotal: true,
+                minExpectedPagesFromFirstCount: expP,
+                expectedPages: expP,
+                totalReported: totR,
+                firstPageSignature: '',
+                onlySeriesFlag: false,
+                inVodFallback: false,
+                attempt: 1,
+                maxAttempts: 4,
+                nextAttemptAt: Date.now() + 400,
+                isWildcard: true
+              };
+              dispatchedQueryKeys.delete(`vod|*|g=0|fb=0|p=${p + offset}`);
+              followUpTasks.push(t);
+            }
+            needsSecondPoolPass = true;
+          }
+          // Check categories that had zero items delivered via wildcard
+          const unpopVod = vodCategories.filter((c) => !vodPopulatedCatIds.has(c.category_id));
+          if (unpopVod.length === 0) {
+            for (const c of vodCategories) {
+              vodAuditMap.set(c.category_id, {
+                category_id: c.category_id,
+                category_name: c.category_name,
+                status: 'complete',
+                itemsCount: Math.max(1, collectedVodByCat.get(c.category_id) || 1),
+                failedPages: []
+              });
+            }
+          } else {
+            for (const c of vodCategories) {
+              if (vodPopulatedCatIds.has(c.category_id)) {
+                vodAuditMap.set(c.category_id, {
+                  category_id: c.category_id,
+                  category_name: c.category_name,
+                  status: 'complete',
+                  itemsCount: collectedVodByCat.get(c.category_id) || 1,
+                  failedPages: []
+                });
+              }
+            }
+            followUpTasks.push(...buildCategoryResumeOrProbeTasks('movie', 'vod', unpopVod, vodAuditMap, wildcardFirstSigVod, undefined, false));
+            needsSecondPoolPass = true;
+          }
+        } else {
+          finalizeAudits('movie', vodCategories, vodAuditMap);
+          const failedVodCats = vodCategories.filter((c) => vodAuditMap.get(c.category_id)?.status === 'failed');
+          if (failedVodCats.length > 0) {
+            for (const c of failedVodCats) {
+              dispatchedProbeKeys.delete(`probe|movie|vod|${c.category_id}|fb=0`);
+              failedPagesByCatKey.delete(`movie:${c.category_id}`);
+            }
+            followUpTasks.push(...buildCategoryResumeOrProbeTasks('movie', 'vod', failedVodCats, vodAuditMap, wildcardFirstSigVod, resumeState?.vod, false));
+            needsSecondPoolPass = true;
+          }
+        }
       }
-    ) => {
-      for (const cat of categories) {
-        const key = `${section}:${cat.category_id}`;
-        const prevAudit = auditMap.get(cat.category_id);
-        if (!prevAudit || prevAudit.status === 'complete' || prevAudit.status === 'empty_confirmed') continue;
-        const fSet = poolRes.failedPagesByCatKey.get(key);
-        const addedCount = poolRes.completedCountByCatKey.get(key) || 0;
-        const totalCount = prevAudit.itemsCount + addedCount;
-        const failedArr = fSet ? Array.from(fSet).sort((a, b) => a - b) : prevAudit.failedPages;
-        const isCatComplete = failedArr.length === 0 && !poolRes.abortedCats.has(key);
-        auditMap.set(cat.category_id, {
-          category_id: cat.category_id,
-          category_name: cat.category_name,
-          status: isCatComplete ? (totalCount > 0 ? 'complete' : 'empty_confirmed') : (totalCount > 0 ? 'partial' : 'failed'),
-          itemsCount: totalCount,
-          failedPages: failedArr
+
+      if (includeSeries && !seriesComplete) {
+        if (seriesUsedBulkMode) {
+          const wcFailed = failedPagesByCatKey.get('series:*');
+          if (wcFailed && wcFailed.size > 0) {
+            const baseQ = buildOrderedCategoryQuery('series', '*', false);
+            const firstRef = firstProbeRefs.series;
+            const offset = firstRef?.pageOffset ?? resumeState?.series?.pageOffset ?? 0;
+            const perP = firstRef?.perPage ?? resumeState?.series?.perPage ?? 14;
+            const expP = firstRef?.expectedPages ?? resumeState?.series?.expectedPages ?? 1;
+            const totR = firstRef?.totalReported ?? resumeState?.series?.totalReported ?? 0;
+            for (const p of Array.from(wcFailed)) {
+              wcFailed.delete(p);
+              const t: SharedPoolPageTask = {
+                taskKind: 'fetch_page',
+                taskId: `retry:series:${p}`,
+                section: 'series',
+                categoryKey: 'series:*',
+                categoryId: '*',
+                categoryName: '*',
+                catOrderIdx: 0,
+                reqType: 'series',
+                baseQuery: baseQ,
+                logicalPage: p,
+                pageOffset: offset,
+                perPage: perP,
+                hasReliableTotal: true,
+                minExpectedPagesFromFirstCount: expP,
+                expectedPages: expP,
+                totalReported: totR,
+                firstPageSignature: '',
+                onlySeriesFlag: false,
+                inVodFallback: false,
+                attempt: 1,
+                maxAttempts: 4,
+                nextAttemptAt: Date.now() + 400,
+                isWildcard: true
+              };
+              dispatchedQueryKeys.delete(`series|*|g=0|fb=0|p=${p + offset}`);
+              followUpTasks.push(t);
+            }
+            needsSecondPoolPass = true;
+          }
+          const unpopSer = seriesCategories.filter((c) => !seriesPopulatedCatIds.has(c.category_id));
+          if (unpopSer.length === 0) {
+            for (const c of seriesCategories) {
+              seriesAuditMap.set(c.category_id, {
+                category_id: c.category_id,
+                category_name: c.category_name,
+                status: 'complete',
+                itemsCount: Math.max(1, collectedSeriesByCat.get(c.category_id) || 1),
+                failedPages: []
+              });
+            }
+          } else {
+            for (const c of seriesCategories) {
+              if (seriesPopulatedCatIds.has(c.category_id)) {
+                seriesAuditMap.set(c.category_id, {
+                  category_id: c.category_id,
+                  category_name: c.category_name,
+                  status: 'complete',
+                  itemsCount: collectedSeriesByCat.get(c.category_id) || 1,
+                  failedPages: []
+                });
+              }
+            }
+            followUpTasks.push(...buildCategoryResumeOrProbeTasks('series', 'series', unpopSer, seriesAuditMap, wildcardFirstSigSeries, undefined, false));
+            needsSecondPoolPass = true;
+          }
+        } else {
+          finalizeAudits('series', seriesCategories, seriesAuditMap);
+          const failedSerCats = seriesCategories.filter((c) => seriesAuditMap.get(c.category_id)?.status === 'failed');
+          if (failedSerCats.length > 0) {
+            for (const c of failedSerCats) {
+              dispatchedProbeKeys.delete(`probe|series|series|${c.category_id}|fb=0`);
+              failedPagesByCatKey.delete(`series:${c.category_id}`);
+            }
+            followUpTasks.push(...buildCategoryResumeOrProbeTasks('series', 'series', failedSerCats, seriesAuditMap, wildcardFirstSigSeries, resumeState?.series, false));
+            needsSecondPoolPass = true;
+          }
+        }
+      }
+
+      if (needsSecondPoolPass && followUpTasks.length > 0) {
+        await runDynamicSharedPool(async (pool) => {
+          pool.enqueueTasks(followUpTasks);
         });
-        if (isCatComplete) {
-          options.onCheckpoint?.({
-            mediaType: section,
-            categoryId: cat.category_id,
-            categoryCompleted: true,
-            emptyConfirmed: totalCount === 0
+        if (includeVod && !vodComplete) finalizeAudits('movie', vodCategories, vodAuditMap);
+        if (includeSeries && !seriesComplete) finalizeAudits('series', seriesCategories, seriesAuditMap);
+      }
+
+      // Hybrid VOD-series check for portals whose Series live inside type=vod
+      if (
+        includeSeries &&
+        !seriesComplete &&
+        !options.retryFailedPagesOnly &&
+        seriesCategories.length > 0 &&
+        seriesById.size === 0 &&
+        existingSeriesIds.size === 0
+      ) {
+        const vodProbeCats = seriesCategories.filter((c) => !vodCategoryIds.has(c.category_id));
+        if (vodProbeCats.length > 0) {
+          await runDynamicSharedPool(async (pool) => {
+            pool.enqueueTasks(
+              buildCategoryResumeOrProbeTasks('series', 'vod', vodProbeCats, seriesAuditMap, wildcardFirstSigSeries, resumeState?.series, true)
+            );
           });
+          finalizeAudits('series', vodProbeCats, seriesAuditMap);
         }
       }
-    };
+    });
 
-    const retryFailedCategoryProbes = async (
-      section: 'movie' | 'series',
-      reqType: 'vod' | 'series',
-      categories: StalkerCategoryItem[],
-      auditMap: Map<string, StalkerCategoryAudit>,
-      wildcardSig: string,
-      sectionResume?: StalkerCatalogResumeState['vod'] | StalkerCatalogResumeState['series']
-    ) => {
-      const failedCats = categories.filter((c) => auditMap.get(c.category_id)?.status === 'failed');
-      if (failedCats.length === 0) return;
-      await runTimedPhase(`retry_failed_probes_${section}`, 'hybrid', async () => {
-        await new Promise((r) => setTimeout(r, 600));
-        const retryTasks: SharedPoolPageTask[] = [];
-        await probeSectionCategories(section, reqType, failedCats, auditMap, wildcardSig, sectionResume, false, retryTasks);
-        if (retryTasks.length > 0) {
-          const retryPoolRes = await runSharedTaskPool(retryTasks);
-          finalizeAudits(section, failedCats, auditMap, retryPoolRes);
-        }
-      }, () => `retriedCats=${failedCats.length}`);
-    };
+    // Check residual wildcard failures so we NEVER mark a section completed while failed pages exist
+    vodWildcardFailedCount = failedPagesByCatKey.get('movie:*')?.size || 0;
+    seriesWildcardFailedCount = failedPagesByCatKey.get('series:*')?.size || 0;
 
-    // =========================================================================
-    // STRICT SEQUENTIAL STAGE 1: MOVIES (extract 100% + save 100% to DB)
-    // =========================================================================
-    if (includeVod) {
-      if (!vodComplete && !vodHasCategoryResume) {
-        await runTimedPhase('phase1_bulk_vod', 'parallel', async () => {
-          const r = await runBulkProbeOnce('movie', 'vod', vodCategories);
-          vodComplete = r.complete;
-          return r;
-        }, (r) => r.complete ? 'accepted' : `rejected:${r.rejectReason || 'unknown'}`);
-      }
-
-      if (!vodComplete) {
-        const vodPageTasks: SharedPoolPageTask[] = [];
-        await runTimedPhase('phase2_probe_vod', 'parallel', () =>
-          probeSectionCategories(
-            'movie',
-            'vod',
-            vodCategories,
-            vodAuditMap,
-            wildcardFirstSigVod,
-            resumeState?.vod,
-            false,
-            vodPageTasks
-          )
-        );
-        if (vodPageTasks.length > 0) {
-          const vodPoolRes = await runTimedPhase('phase3_vod_pool', 'parallel', () =>
-            runSharedTaskPool(vodPageTasks)
-          );
-          finalizeAudits('movie', vodCategories, vodAuditMap, vodPoolRes);
-        }
-        await retryFailedCategoryProbes('movie', 'vod', vodCategories, vodAuditMap, wildcardFirstSigVod, resumeState?.vod);
-      }
-
+    // Flush uncategorized leftovers & evaluate exact completeness for Movies
+    if (includeVod && !vodComplete) {
       if (pendingUncatMovies.size > 0 || pendingUncatHybrid.size > 0) {
         const remMovies: StalkerMediaItem[] = [];
         const remHybrid: StalkerMediaItem[] = [];
@@ -5927,19 +7039,21 @@ export async function fetchStalkerVodAndSeriesCatalog(
         }
       }
 
-      await batchEmitChain;
-
-      const vodAuditsStage = Array.from(vodAuditMap.values());
-      const vodFailedStage = vodAuditsStage.filter((a) => a.status === 'failed' || a.status === 'partial');
-      const vodIsCompleteStage =
-        vodCategories.length > 0
-          ? vodFailedStage.length === 0 && (vodComplete || vodAuditMap.size >= vodCategories.length)
-          : vodComplete;
-
-      if (vodIsCompleteStage) {
-        const vodCompSnap = buildSectionCompletenessSnapshot('movie', true);
+      const vodFailedNow = Array.from(vodAuditMap.values()).filter((a) => a.status === 'failed' || a.status === 'partial');
+      const vodTrulyComplete =
+        vodWildcardFailedCount === 0 &&
+        vodFailedNow.length === 0 &&
+        (vodCategories.length === 0 || vodAuditMap.size >= vodCategories.length || vodUsedBulkMode);
+      vodComplete = vodTrulyComplete;
+      if (vodTrulyComplete && sectionEndedAt.movie === null) sectionEndedAt.movie = Date.now();
+      const vodCompSnap = buildSectionCompletenessSnapshot('movie', vodTrulyComplete);
+      if (vodTrulyComplete) {
         notifySectionCompleteIfVerified('movie', vodCompSnap);
-        await sectionCompleteChain;
+        options.onCheckpoint?.({
+          mediaType: 'movie',
+          categoryId: '*',
+          wildcardCompleted: vodUsedBulkMode
+        });
         if (!hasResumeProgress && (moviesById.size > 0 || hybridById.size > 0)) {
           vodListCache.set(vodCacheKey, {
             movies: Array.from(moviesById.values()),
@@ -5951,109 +7065,8 @@ export async function fetchStalkerVodAndSeriesCatalog(
       }
     }
 
-    // =========================================================================
-    // STRICT SEQUENTIAL STAGE 2: SERIES (starts ONLY after Movies finishes)
-    // =========================================================================
-    if (includeSeries) {
-      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-      if (includeVod && !Boolean(resumeState?.vod?.completed)) {
-        adaptive.resetForNextSection();
-        await new Promise((r) => setTimeout(r, 200));
-        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-      }
-
-      if (!seriesComplete && !seriesHasCategoryResume) {
-        await runTimedPhase('phase1_bulk_series', 'parallel', async () => {
-          const r = await runBulkProbeOnce('series', 'series', seriesCategories);
-          seriesComplete = r.complete;
-          return r;
-        }, (r) => r.complete ? 'accepted' : `rejected:${r.rejectReason || 'unknown'}`);
-      }
-
-      if (!seriesComplete) {
-        const seriesPageTasks: SharedPoolPageTask[] = [];
-        await runTimedPhase('phase2_probe_series', 'parallel', () =>
-          probeSectionCategories(
-            'series',
-            'series',
-            seriesCategories,
-            seriesAuditMap,
-            wildcardFirstSigSeries,
-            resumeState?.series,
-            false,
-            seriesPageTasks
-          )
-        );
-        if (seriesPageTasks.length > 0) {
-          const serPoolRes = await runTimedPhase('phase3_series_pool', 'parallel', () =>
-            runSharedTaskPool(seriesPageTasks)
-          );
-          finalizeAudits('series', seriesCategories, seriesAuditMap, serPoolRes);
-        }
-        await retryFailedCategoryProbes('series', 'series', seriesCategories, seriesAuditMap, wildcardFirstSigSeries, resumeState?.series);
-      }
-
-      // Hybrid VOD-series check for portals whose Series live inside type=vod
-      if (!seriesComplete && seriesCategories.length > 0) {
-        const emptySeriesCats = seriesCategories.filter((c) => {
-          const st = seriesAuditMap.get(c.category_id);
-          return !seriesPopulatedCatIds.has(c.category_id) && (!st || st.status === 'empty_confirmed');
-        });
-        const vodProbeCats =
-          seriesById.size === 0 && existingSeriesIds.size === 0
-            ? seriesCategories
-            : emptySeriesCats.filter((c) => !vodCategoryIds.has(c.category_id));
-        if (vodProbeCats.length > 0) {
-          await runTimedPhase('hybrid_vod_series_check', 'parallel', async () => {
-            const hybridTasks: SharedPoolPageTask[] = [];
-            await probeSectionCategories(
-              'series',
-              'vod',
-              vodProbeCats,
-              seriesAuditMap,
-              wildcardFirstSigSeries,
-              resumeState?.series,
-              true,
-              hybridTasks
-            );
-            if (hybridTasks.length > 0) {
-              const hPoolRes = await runSharedTaskPool(hybridTasks);
-              for (const cat of vodProbeCats) {
-                const key = `series:${cat.category_id}`;
-                const prevAudit = seriesAuditMap.get(cat.category_id);
-                const fSet = hPoolRes.failedPagesByCatKey.get(key);
-                const addedCount = hPoolRes.completedCountByCatKey.get(key) || 0;
-                const totalCount = (prevAudit?.itemsCount || 0) + addedCount;
-                const failedArr = fSet ? Array.from(fSet).sort((a, b) => a - b) : [];
-                const nextStatus =
-                  failedArr.length === 0
-                    ? (totalCount > 0 ? 'complete' : 'empty_confirmed')
-                    : totalCount > 0
-                      ? 'partial'
-                      : prevAudit?.status === 'empty_confirmed' && seriesById.size > 0
-                        ? 'empty_confirmed'
-                        : 'failed';
-                seriesAuditMap.set(cat.category_id, {
-                  category_id: cat.category_id,
-                  category_name: cat.category_name,
-                  status: nextStatus,
-                  itemsCount: totalCount,
-                  failedPages: nextStatus === 'empty_confirmed' ? [] : failedArr
-                });
-                if (nextStatus !== 'failed' && nextStatus !== 'partial') {
-                  options.onCheckpoint?.({
-                    mediaType: 'series',
-                    categoryId: cat.category_id,
-                    categoryCompleted: true,
-                    emptyConfirmed: totalCount === 0
-                  });
-                }
-              }
-            }
-          }, () => `probedCats=${vodProbeCats.length}`);
-        }
-      }
-
+    // Flush uncategorized leftovers & evaluate exact completeness for Series
+    if (includeSeries && !seriesComplete) {
       if (pendingUncatSeries.size > 0) {
         const remSeries: StalkerMediaItem[] = [];
         for (const s of pendingUncatSeries.values()) {
@@ -6068,19 +7081,21 @@ export async function fetchStalkerVodAndSeriesCatalog(
         }
       }
 
-      await batchEmitChain;
-
-      const seriesAuditsStage = Array.from(seriesAuditMap.values());
-      const seriesFailedStage = seriesAuditsStage.filter((a) => a.status === 'failed' || a.status === 'partial');
-      const seriesIsCompleteStage =
-        seriesCategories.length > 0
-          ? seriesFailedStage.length === 0 && (seriesComplete || seriesAuditMap.size >= seriesCategories.length)
-          : seriesComplete;
-
-      if (seriesIsCompleteStage) {
-        const serCompSnap = buildSectionCompletenessSnapshot('series', true);
+      const seriesFailedNow = Array.from(seriesAuditMap.values()).filter((a) => a.status === 'failed' || a.status === 'partial');
+      const seriesTrulyComplete =
+        seriesWildcardFailedCount === 0 &&
+        seriesFailedNow.length === 0 &&
+        (seriesCategories.length === 0 || seriesAuditMap.size >= seriesCategories.length || seriesUsedBulkMode);
+      seriesComplete = seriesTrulyComplete;
+      if (seriesTrulyComplete && sectionEndedAt.series === null) sectionEndedAt.series = Date.now();
+      const serCompSnap = buildSectionCompletenessSnapshot('series', seriesTrulyComplete);
+      if (seriesTrulyComplete) {
         notifySectionCompleteIfVerified('series', serCompSnap);
-        await sectionCompleteChain;
+        options.onCheckpoint?.({
+          mediaType: 'series',
+          categoryId: '*',
+          wildcardCompleted: seriesUsedBulkMode
+        });
         if (!hasResumeProgress && seriesById.size > 0) {
           seriesListCache.set(seriesCacheKey, {
             series: Array.from(seriesById.values()),
@@ -6091,6 +7106,51 @@ export async function fetchStalkerVodAndSeriesCatalog(
       }
     }
 
+    // Emit final telemetry snapshot so outer callers see verified completion & frozen endedAt
+    if (sectionStartedAt.movie !== null && sectionEndedAt.movie === null) {
+      sectionEndedAt.movie = Date.now();
+    }
+    if (sectionStartedAt.series !== null && sectionEndedAt.series === null) {
+      sectionEndedAt.series = Date.now();
+    }
+    if (options.onTelemetry) {
+      const buildEndStats = (sec: 'movie' | 'series'): StalkerSectionLivePageStats => {
+        const prefix = sec === 'movie' ? 'vod:' : 'series:';
+        const catPrefix = `${sec}:`;
+        let failed = 0;
+        for (const fk of failedPageKeys) {
+          if (fk.startsWith(prefix)) failed++;
+        }
+        let knownTotal = 0;
+        for (const [k, v] of knownPagesByCatKey.entries()) {
+          if (k.startsWith(catPrefix)) knownTotal += v;
+        }
+        const completed = sectionSucceededPageKeys[sec].size;
+        const isDone = sec === 'movie' ? vodComplete : seriesComplete;
+        const effectiveTotal = Math.max(knownTotal, completed + failed);
+        return {
+          startedAt: sectionStartedAt[sec],
+          endedAt: sectionEndedAt[sec],
+          completed: isDone,
+          completedPages: completed,
+          remainingPages: isDone ? 0 : Math.max(0, effectiveTotal - completed - failed),
+          failedPages: failed,
+          retryingPages: 0,
+          totalKnownPages: effectiveTotal
+        };
+      };
+      try {
+        options.onTelemetry({
+          movie: buildEndStats('movie'),
+          series: buildEndStats('series'),
+          watchdog: latestWatchdogDiag
+        });
+      } catch {}
+    }
+
+    await batchEmitChain.catch(() => {});
+    await sectionCompleteChain.catch(() => {});
+
     const vodAudits = Array.from(vodAuditMap.values());
     const vodFailedCategories = vodAudits.filter((a) => a.status === 'failed' || a.status === 'partial');
     const vodEmptyCategories = vodAudits.filter((a) => a.status === 'empty_confirmed');
@@ -6098,9 +7158,9 @@ export async function fetchStalkerVodAndSeriesCatalog(
     const vodIsComplete =
       !includeVod
         ? true
-        : vodCategories.length > 0
-          ? vodFailedCategories.length === 0 && (vodComplete || vodAuditMap.size >= vodCategories.length)
-          : vodComplete;
+        : (vodWildcardFailedCount === 0 &&
+          vodFailedCategories.length === 0 &&
+          (vodCategories.length === 0 ? vodComplete : (vodComplete || vodAuditMap.size >= vodCategories.length)));
 
     const seriesAudits = Array.from(seriesAuditMap.values());
     const seriesFailedCategories = seriesAudits.filter((a) => a.status === 'failed' || a.status === 'partial');
@@ -6109,9 +7169,9 @@ export async function fetchStalkerVodAndSeriesCatalog(
     const seriesIsComplete =
       !includeSeries
         ? true
-        : seriesCategories.length > 0
-          ? seriesFailedCategories.length === 0 && (seriesComplete || seriesAuditMap.size >= seriesCategories.length)
-          : seriesComplete;
+        : (seriesWildcardFailedCount === 0 &&
+          seriesFailedCategories.length === 0 &&
+          (seriesCategories.length === 0 ? seriesComplete : (seriesComplete || seriesAuditMap.size >= seriesCategories.length)));
 
     const movies = Array.from(moviesById.values());
     const hybridSeries = Array.from(hybridById.values());
@@ -6119,7 +7179,7 @@ export async function fetchStalkerVodAndSeriesCatalog(
 
     const vodCompleteness: StalkerCollectionCompleteness = {
       isComplete: vodIsComplete,
-      usedWildcardOnly: Boolean(resumeState?.vod?.wildcardCompleted) || (vodComplete && vodFailedCategories.length === 0),
+      usedWildcardOnly: Boolean(resumeState?.vod?.wildcardCompleted) || (vodIsComplete && vodUsedBulkMode && vodFailedCategories.length === 0),
       totalReported: Math.max(vodMaxExpected, movies.length + hybridSeries.length + existingMovieIds.size),
       extractedCount: movies.length + hybridSeries.length,
       failedCategories: vodFailedCategories,
@@ -6129,7 +7189,7 @@ export async function fetchStalkerVodAndSeriesCatalog(
 
     const seriesCompleteness: StalkerCollectionCompleteness = {
       isComplete: seriesIsComplete,
-      usedWildcardOnly: Boolean(resumeState?.series?.wildcardCompleted) || (seriesComplete && seriesFailedCategories.length === 0),
+      usedWildcardOnly: Boolean(resumeState?.series?.wildcardCompleted) || (seriesIsComplete && seriesUsedBulkMode && seriesFailedCategories.length === 0),
       totalReported: Math.max(seriesMaxExpected, series.length + existingSeriesIds.size),
       extractedCount: series.length,
       failedCategories: seriesFailedCategories,
@@ -6137,12 +7197,36 @@ export async function fetchStalkerVodAndSeriesCatalog(
       populatedCategoriesCount: seriesPopulatedCount || seriesPopulatedCatIds.size
     };
 
-    await sectionCompleteChain;
+    await sectionCompleteChain.catch(() => {});
 
-    const finalStatusSnapshot: StalkerExtractionPerfReport['finalStatus'] =
-      vodIsComplete && seriesIsComplete ? 'completed' : 'paused';
+    const allDone = vodIsComplete && seriesIsComplete && failedPageKeys.size === 0;
+    const finalStatusSnapshot: StalkerExtractionPerfReport['finalStatus'] = allDone ? 'completed' : 'paused';
+    stopReason = allDone
+      ? 'completed_all_pages'
+      : `partial_failed_pages(vodWcFailed=${vodWildcardFailedCount},seriesWcFailed=${seriesWildcardFailedCount},failedCats=${vodFailedCategories.length + seriesFailedCategories.length},failedPageKeys=${failedPageKeys.size}${lastBatchEmitError ? `,dbErr=${lastBatchEmitError}` : ''})`;
+
     const perfReport = buildCurrentPerfReport(finalStatusSnapshot);
     saveStalkerExtractionPerfReport(perfReport);
+    try {
+      console.info('[StalkerPerf]', JSON.stringify({
+        finalStatus: perfReport.finalStatus,
+        stopReason: perfReport.stopReason,
+        activeMs: perfReport.timings.vodSeriesActiveMs,
+        vodMs: perfReport.timings.vodTotalMs,
+        seriesMs: perfReport.timings.seriesTotalMs,
+        succeededPages: perfReport.pages.succeededPages,
+        failedPages: perfReport.pages.failedPages,
+        pendingPages: perfReport.pages.pendingPages,
+        retryCount: perfReport.pages.retryCount,
+        lastProcessedPage: perfReport.pages.lastProcessedPage,
+        requests: perfReport.requests.totalHttpRequests,
+        duplicatesSkipped: perfReport.requests.duplicateRequestsSkipped,
+        peakWorkers: perfReport.concurrency.peakWorkers,
+        peakHttp: perfReport.concurrency.observedPeakHttpConcurrency,
+        movies: movies.length,
+        series: series.length
+      }));
+    } catch {}
 
     return {
       movies,
@@ -6155,6 +7239,9 @@ export async function fetchStalkerVodAndSeriesCatalog(
   } catch (err: any) {
     const failStatus: StalkerExtractionPerfReport['finalStatus'] =
       err?.name === 'AbortError' || signal?.aborted ? 'aborted' : 'error';
+    stopReason = failStatus === 'aborted'
+      ? 'aborted_by_signal'
+      : `error:${String(err?.message || err).slice(0, 140)}`;
     const failReport = buildCurrentPerfReport(failStatus);
     if (err?.message && failStatus === 'error') {
       failReport.errors.unshift({
@@ -6163,6 +7250,16 @@ export async function fetchStalkerVodAndSeriesCatalog(
       });
     }
     saveStalkerExtractionPerfReport(failReport);
+    try {
+      console.warn('[StalkerPerf]', JSON.stringify({
+        finalStatus: failStatus,
+        stopReason,
+        succeededPages: failReport.pages.succeededPages,
+        failedPages: failReport.pages.failedPages,
+        pendingPages: failReport.pages.pendingPages,
+        lastProcessedPage: failReport.pages.lastProcessedPage
+      }));
+    } catch {}
     throw err;
   } finally {
     if (activeVodSeriesPerfCollectors.get(perfCollectorKey) === perfCollector) {

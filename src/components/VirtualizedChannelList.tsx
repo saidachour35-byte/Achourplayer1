@@ -1,9 +1,10 @@
 // Virtualized TV channel & VOD poster list (src/components/VirtualizedChannelList.tsx)
 import React, { useRef, useState, useEffect, useLayoutEffect, useCallback, useMemo, useImperativeHandle } from 'react';
 import { ParsedChannel } from './LivePlayer';
-import { Play, Film, Clapperboard, Star } from 'lucide-react';
+import { Play, Film, Clapperboard, Star, Trash2, Check } from 'lucide-react';
 import { setTVFocus, isTVOrLowEndDevice } from '../utils/tvNavigation';
 import { isNativeApp } from '../utils/platform';
+import { formatPlaybackClock } from '../utils/vodProgressService';
 
 export interface VirtualizedChannelListHandle {
   focusIndex: (index: number) => void;
@@ -34,6 +35,7 @@ interface VirtualizedListProps {
   fetchMediaDetails?: (ch: ParsedChannel) => void;
   onColumnCountChange?: (count: number) => void;
   isFullscreen?: boolean;
+  onRemoveHistoryItem?: (streamId: string) => void;
 }
 
 const ITEM_HEIGHT = 64;
@@ -456,6 +458,7 @@ const VodListRow: React.FC<{
   onSelectChannel: (channel: ParsedChannel) => void;
   onFocusChannel?: (index: number) => void;
   fetchMediaDetails?: (ch: ParsedChannel) => void;
+  onRemoveHistoryItem?: (streamId: string) => void;
 }> = React.memo(({
   ch,
   idx,
@@ -465,12 +468,19 @@ const VodListRow: React.FC<{
   mediaType,
   onSelectChannel,
   onFocusChannel,
-  fetchMediaDetails
+  fetchMediaDetails,
+  onRemoveHistoryItem
 }) => {
   const imgSrc = ch.stream_icon || ch.cover || ch.logo;
   const ratingVal = ch.rating ? String(ch.rating).trim() : '';
   const yearVal = ch.releaseDate || ch.year ? String(ch.releaseDate || ch.year).trim() : '';
   const durationVal = ch.duration ? String(ch.duration).trim() : '';
+  const posSec = Number((ch as any).progressPositionSec || 0);
+  const durSec = Number((ch as any).progressDurationSec || 0);
+  const isCompleted = Boolean((ch as any).progressCompleted);
+  const seasonNum = Number((ch as any).progressSeasonNum || 0);
+  const episodeNum = Number((ch as any).progressEpisodeNum || 0);
+  const showPausedProgress = !isCompleted && posSec >= 5;
 
   const fallbackThumb = useMemo(() => (
     mediaType === 'movie'
@@ -546,20 +556,47 @@ const VodListRow: React.FC<{
                 {durationVal}
               </span>
             )}
+            {isCompleted && (
+              <span className="px-1.5 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[10px] font-medium flex items-center gap-1">
+                <Check size={10} />
+                {isRtl ? 'تمت المشاهدة' : 'Watched'}
+              </span>
+            )}
+            {showPausedProgress && (
+              <span className="px-1.5 py-0.5 rounded-md bg-gold/15 border border-gold/35 text-gold text-[10px] font-sans tabular-nums">
+                {seasonNum > 0 && episodeNum > 0 ? `S${seasonNum} E${episodeNum} • ` : ''}
+                {formatPlaybackClock(posSec)}
+              </span>
+            )}
           </div>
         </div>
 
-        <div className="w-9 h-9 rounded-xl text-gold flex items-center justify-center shrink-0 transition-colors">
-          <Play size={16} className="fill-current" />
+        <div className="flex items-center gap-1.5 shrink-0">
+          {onRemoveHistoryItem && (
+            <button
+              type="button"
+              title={isRtl ? 'حذف من السجل' : 'Remove from History'}
+              onClick={(e) => {
+                e.stopPropagation();
+                onRemoveHistoryItem(String((ch as any).series_id || ch.stream_id || (ch as any).id || ''));
+              }}
+              className="w-8 h-8 rounded-full bg-white/10 hover:bg-red-600/90 text-zinc-200 hover:text-white flex items-center justify-center transition-colors outline-none cursor-pointer"
+            >
+              <Trash2 size={14} />
+            </button>
+          )}
+          <div className="w-9 h-9 rounded-xl text-gold flex items-center justify-center shrink-0 transition-colors">
+            <Play size={16} className="fill-current" />
+          </div>
         </div>
-        {Number((ch as any).progressPositionSec || 0) >= 8 && (
+        {showPausedProgress && (
           <div className="absolute bottom-0 left-3 right-3 h-1 rounded-full bg-white/15 overflow-hidden pointer-events-none">
             <div
               className="h-full bg-gold rounded-full"
               style={{
                 width: `${
-                  Number((ch as any).progressDurationSec || 0) > 0
-                    ? Math.min(100, Math.max(8, Math.round((Number((ch as any).progressPositionSec) / Number((ch as any).progressDurationSec)) * 100)))
+                  durSec > 0
+                    ? Math.min(100, Math.max(8, Math.round((posSec / durSec) * 100)))
                     : 35
                 }%`
               }}
@@ -583,6 +620,7 @@ const VodPosterCard: React.FC<{
   onSelectChannel: (channel: ParsedChannel) => void;
   onFocusChannel?: (index: number) => void;
   fetchMediaDetails?: (ch: ParsedChannel) => void;
+  onRemoveHistoryItem?: (streamId: string) => void;
 }> = React.memo(({
   ch,
   idx,
@@ -594,7 +632,8 @@ const VodPosterCard: React.FC<{
   showTitle,
   onSelectChannel,
   onFocusChannel,
-  fetchMediaDetails
+  fetchMediaDetails,
+  onRemoveHistoryItem
 }) => {
   const imgSrc = ch.stream_icon || ch.logo || ch.cover;
 
@@ -648,20 +687,51 @@ const VodPosterCard: React.FC<{
           <span className="achour-poster-lamp-spill" />
         </div>
 
-        {Number((ch as any).progressPositionSec || 0) >= 8 && (
-          <div className="absolute bottom-0 left-0 right-0 h-1.5 bg-black/75 z-10 pointer-events-none">
-            <div
-              className="h-full bg-gold"
-              style={{
-                width: `${
-                  Number((ch as any).progressDurationSec || 0) > 0
-                    ? Math.min(100, Math.max(8, Math.round((Number((ch as any).progressPositionSec) / Number((ch as any).progressDurationSec)) * 100)))
-                    : 35
-                }%`
-              }}
-            />
-          </div>
+        {onRemoveHistoryItem && (
+          <button
+            type="button"
+            title={isRtl ? 'حذف من السجل' : 'Remove from History'}
+            onClick={(e) => {
+              e.stopPropagation();
+              onRemoveHistoryItem(String((ch as any).series_id || ch.stream_id || (ch as any).id || ''));
+            }}
+            className={`absolute top-2 ${isRtl ? 'left-2' : 'right-2'} z-20 w-8 h-8 rounded-full bg-black/75 hover:bg-red-600/90 text-white flex items-center justify-center transition-colors shadow-md outline-none cursor-pointer`}
+          >
+            <Trash2 size={14} />
+          </button>
         )}
+
+        {Boolean((ch as any).progressCompleted) ? (
+          <div
+            className={`absolute top-2 ${isRtl ? 'right-2' : 'left-2'} z-10 px-1.5 py-0.5 rounded-md bg-emerald-600/90 text-white text-[10px] font-medium flex items-center gap-1 shadow pointer-events-none`}
+          >
+            <Check size={10} />
+            <span>{isRtl ? 'تمت المشاهدة' : 'Watched'}</span>
+          </div>
+        ) : Number((ch as any).progressPositionSec || 0) >= 5 ? (
+          <>
+            <div
+              className={`absolute bottom-2 ${isRtl ? 'right-2' : 'left-2'} z-10 px-1.5 py-0.5 rounded-md bg-black/80 border border-gold/45 text-gold text-[10px] font-sans tabular-nums shadow pointer-events-none`}
+            >
+              {Number((ch as any).progressSeasonNum || 0) > 0 && Number((ch as any).progressEpisodeNum || 0) > 0
+                ? `S${Number((ch as any).progressSeasonNum)} E${Number((ch as any).progressEpisodeNum)} • `
+                : ''}
+              {formatPlaybackClock(Number((ch as any).progressPositionSec || 0))}
+            </div>
+            <div className="absolute bottom-0 left-0 right-0 h-1.5 bg-black/75 z-10 pointer-events-none">
+              <div
+                className="h-full bg-gold"
+                style={{
+                  width: `${
+                    Number((ch as any).progressDurationSec || 0) > 0
+                      ? Math.min(100, Math.max(8, Math.round((Number((ch as any).progressPositionSec) / Number((ch as any).progressDurationSec)) * 100)))
+                      : 35
+                  }%`
+                }}
+              />
+            </div>
+          </>
+        ) : null}
       </div>
 
       {showTitle && (
@@ -696,7 +766,8 @@ export const VirtualizedChannelList = React.forwardRef<VirtualizedChannelListHan
   onReorderChannel,
   fetchMediaDetails,
   onColumnCountChange,
-  isFullscreen
+  isFullscreen,
+  onRemoveHistoryItem
 }, ref) => {
   const isFireTV =
     typeof navigator !== 'undefined' &&
@@ -1353,6 +1424,7 @@ export const VirtualizedChannelList = React.forwardRef<VirtualizedChannelListHan
                   onSelectChannel={onSelectChannel}
                   onFocusChannel={onFocusChannel}
                   fetchMediaDetails={fetchMediaDetails}
+                  onRemoveHistoryItem={onRemoveHistoryItem}
                 />
               ))}
             </div>
@@ -1382,6 +1454,7 @@ export const VirtualizedChannelList = React.forwardRef<VirtualizedChannelListHan
               onSelectChannel={onSelectChannel}
               onFocusChannel={onFocusChannel}
               fetchMediaDetails={fetchMediaDetails}
+              onRemoveHistoryItem={onRemoveHistoryItem}
             />
           ))}
         </div>

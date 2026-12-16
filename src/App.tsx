@@ -352,7 +352,8 @@ export default function App() {
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('achour_native_resume', onNativeResume);
 
-    let capStateListener: any = null;
+    let disposed = false;
+    let capStateListener: Promise<any> | null = null;
     try {
       capStateListener = CapacitorApp.addListener('appStateChange', ({ isActive }: any) => {
         if (isActive) {
@@ -361,18 +362,23 @@ export default function App() {
           flushSettings();
         }
       });
+      Promise.resolve(capStateListener)
+        .then((handle: any) => {
+          if (disposed && handle && typeof handle.remove === 'function') {
+            Promise.resolve(handle.remove()).catch(() => {});
+          }
+        })
+        .catch(() => {});
     } catch {}
 
     return () => {
+      disposed = true;
       flushSettings();
       delete (window as any).__ACHOUR_FLUSH_SETTINGS__;
       window.removeEventListener('pagehide', flushSettings);
       window.removeEventListener('beforeunload', flushSettings);
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('achour_native_resume', onNativeResume);
-      if (capStateListener && typeof capStateListener.remove === 'function') {
-        capStateListener.remove();
-      }
     };
   }, []);
 
@@ -488,11 +494,19 @@ export default function App() {
       triggerBack();
     };
 
-    let capBackListener: any = null;
+    let disposed = false;
+    let capBackListener: Promise<any> | null = null;
     try {
       capBackListener = CapacitorApp.addListener('backButton', ({ canGoBack }: any) => {
         triggerBack();
       });
+      Promise.resolve(capBackListener)
+        .then((handle: any) => {
+          if (disposed && handle && typeof handle.remove === 'function') {
+            Promise.resolve(handle.remove()).catch(() => {});
+          }
+        })
+        .catch(() => {});
     } catch (e) {}
 
     const handleGlobalBack = (e: KeyboardEvent) => {
@@ -510,11 +524,9 @@ export default function App() {
 
     window.addEventListener('keydown', handleGlobalBack, { capture: true });
     return () => {
+      disposed = true;
       window.removeEventListener('popstate', handlePopState);
       window.removeEventListener('keydown', handleGlobalBack, { capture: true });
-      if (capBackListener && typeof capBackListener.remove === 'function') {
-        capBackListener.remove();
-      }
       delete (window as any).handleAndroidBack;
     };
   }, []);

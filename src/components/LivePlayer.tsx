@@ -38,6 +38,8 @@ import {
   WATCH_HISTORY_CAT_ID,
   getWatchHistory,
   addToWatchHistory,
+  removeFromWatchHistory,
+  clearWatchHistoryByType,
   saveLastWatchedChannel
 } from '../utils/watchHistoryService';
 import {
@@ -90,12 +92,11 @@ import {
 } from '../lib/db';
 import { StreamingM3UParser } from '../utils/streamScanner';
 import {
-  CONTINUE_WATCHING_CAT_ID,
   cleanVodEntityId,
-  getContinueWatchingItems,
   getVodProgress,
   clearVodProgress,
   getSeriesLastUnfinishedEpisode,
+  getSeriesLastWatchedEpisode,
   getSeriesEpisodesProgressMap,
   formatPlaybackClock,
   MIN_RESUME_POSITION_SEC
@@ -195,7 +196,7 @@ const useLongPress = (callback: () => void, ms = 500, enabled = true) => {
 };
 
 const CategoryButton = React.memo(({ cat, catIdx, isSelected, onSelect, onFocusIdx, onReorder, categories, showNumber }: any) => {
-  const canReorder = Boolean(onReorder) && cat?.category_id !== '__all__' && cat?.category_id !== WATCH_HISTORY_CAT_ID && cat?.category_id !== CONTINUE_WATCHING_CAT_ID && cat?.category_id !== 'favorites';
+  const canReorder = Boolean(onReorder) && cat?.category_id !== '__all__' && cat?.category_id !== WATCH_HISTORY_CAT_ID && cat?.category_id !== 'favorites';
   const longPress = useLongPress(() => {
     if (canReorder && onReorder) {
       markLongPressModalOpened(700);
@@ -1674,18 +1675,40 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
     mode: 'prompt' | 'resume' | 'restart';
     positionSec?: number;
   }>({ mode: 'prompt' });
+  const [historyResumeModal, setHistoryResumeModal] = useState<{
+    channel: ParsedChannel;
+    progress: ReturnType<typeof getVodProgress>;
+  } | null>(null);
+  const historyModalOpenedAtRef = useRef<number>(0);
+  const historyModalBackdropDownRef = useRef<boolean>(false);
+  const [confirmClearHistoryModal, setConfirmClearHistoryModal] = useState(false);
+  const clearHistoryBackdropDownRef = useRef<boolean>(false);
   const activeSeriesParentRef = useRef<ParsedChannel | null>(null);
   const returningEpisodeIdRef = useRef<string | null>(null);
   const autoSeasonSelectedRef = useRef<string | null>(null);
   const autoPlayAttemptRef = useRef<ParsedChannel | null>(initialChannelToPlay || null);
   const autoPlayTriggeredRef = useRef(false);
   const autoPlayFallbackCalledRef = useRef(false);
-  const [watchItResumeModal, setWatchItResumeModal] = useState<{
-    channel: ParsedChannel;
-    progress: any;
-  } | null>(null);
-  const watchItModalBackdropDownRef = useRef<boolean>(false);
-  const watchItModalOpenedAtRef = useRef<number>(0);
+
+  const normalizeSeriesHistoryEntry = useCallback((rawMedia: any, effPlId: string): ParsedChannel | null => {
+    const parent = activeSeriesParentRef.current;
+    const candidate = parent || rawMedia;
+    if (!candidate) return null;
+    const rawId = (parent as any)?.series_id || parent?.stream_id || (rawMedia as any)?.series_id || rawMedia?.stream_id || (rawMedia as any)?.id;
+    const canonicalId = cleanVodEntityId(rawId, effPlId) || String(rawId || '').trim();
+    if (!canonicalId) return null;
+    const seriesTitle = parent?.name || (rawMedia as any)?.series_name || rawMedia?.name || '';
+    const seriesPoster = parent?.stream_icon || parent?.cover || parent?.logo || (rawMedia as any)?.series_poster || rawMedia?.stream_icon || rawMedia?.cover || rawMedia?.logo || '';
+    return {
+      ...candidate,
+      stream_id: canonicalId,
+      series_id: canonicalId,
+      name: seriesTitle,
+      stream_icon: seriesPoster,
+      cover: parent?.cover || seriesPoster,
+      type: 'series'
+    } as ParsedChannel;
+  }, []);
 
   useEffect(() => {
     const onHistChanged = () => setHistoryRevision(r => r + 1);
@@ -1851,7 +1874,10 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
     if (targetItem) {
       addToRecents(targetItem);
       if (resolvedType === 'series') {
-        addToWatchHistory('series', activeSeriesParentRef.current || targetItem, effPlId);
+        const seriesEntry = normalizeSeriesHistoryEntry(targetItem, effPlId);
+        if (seriesEntry) {
+          addToWatchHistory('series', seriesEntry, effPlId);
+        }
       } else if (resolvedType === 'movie') {
         addToWatchHistory('movie', targetItem, effPlId);
       } else {
@@ -2175,15 +2201,33 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
           if (!isMounted) return;
           dbLookupSettledKeyRef.current = channelCacheKey;
           const histType = (typeToLoad === 'movie' || typeToLoad === 'series') ? typeToLoad : 'live';
-          setChannels(getWatchHistory(histType, effectivePlId));
-          return;
-        }
-
-        if (selectedCategory === CONTINUE_WATCHING_CAT_ID) {
-          if (!isMounted) return;
-          dbLookupSettledKeyRef.current = channelCacheKey;
-          const vodType: 'movie' | 'series' = typeToLoad === 'series' ? 'series' : 'movie';
-          setChannels(getContinueWatchingItems(vodType, effectivePlId, getWatchHistory(vodType, effectivePlId)));
+          const rawHist = getWatchHistory(histType, effectivePlId);
+          const enriched = histType === 'live'
+            ? rawHist
+            : rawHist.map(item => {
+                const sid = cleanVodEntityId(
+                  histType === 'series' ? ((item as any).series_id || item.stream_id || (item as any).id) : (item.stream_id || (item as any).id),
+                  effectivePlId
+                );
+                const prog = histType === 'series'
+                  ? (getSeriesLastUnfinishedEpisode(effectivePlId, sid) || getSeriesLastWatchedEpisode(effectivePlId, sid))
+                  : getVodProgress({
+                      mediaType: 'movie',
+                      playlistId: effectivePlId,
+                      streamId: sid
+                    });
+                if (!prog) return item;
+                return {
+                  ...item,
+                  progressPositionSec: prog.positionSec,
+                  progressDurationSec: prog.durationSec,
+                  progressCompleted: prog.completed,
+                  progressSeasonNum: prog.seasonNum,
+                  progressEpisodeNum: prog.episodeNum,
+                  progressEpisodeId: prog.episodeId
+                };
+              });
+          setChannels(enriched);
           return;
         }
 
@@ -2239,15 +2283,50 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
       const effectivePlId = activePlaylist?.id || settings.activePlaylistId || 'default';
       const typeToLoad = mediaType === 'favorites' ? 'live' : mediaType;
       const histType = (typeToLoad === 'movie' || typeToLoad === 'series') ? typeToLoad : 'live';
-      setChannels(getWatchHistory(histType, effectivePlId));
-      return;
-    }
-    if (selectedCategory === CONTINUE_WATCHING_CAT_ID) {
-      const effectivePlId = activePlaylist?.id || settings.activePlaylistId || 'default';
-      const vodType: 'movie' | 'series' = mediaType === 'series' ? 'series' : 'movie';
-      setChannels(getContinueWatchingItems(vodType, effectivePlId, getWatchHistory(vodType, effectivePlId)));
+      const rawHist = getWatchHistory(histType, effectivePlId);
+      const enriched = histType === 'live'
+        ? rawHist
+        : rawHist.map(item => {
+            const sid = cleanVodEntityId(
+              histType === 'series' ? ((item as any).series_id || item.stream_id || (item as any).id) : (item.stream_id || (item as any).id),
+              effectivePlId
+            );
+            const prog = histType === 'series'
+              ? (getSeriesLastUnfinishedEpisode(effectivePlId, sid) || getSeriesLastWatchedEpisode(effectivePlId, sid))
+              : getVodProgress({
+                  mediaType: 'movie',
+                  playlistId: effectivePlId,
+                  streamId: sid
+                });
+            if (!prog) return item;
+            return {
+              ...item,
+              progressPositionSec: prog.positionSec,
+              progressDurationSec: prog.durationSec,
+              progressCompleted: prog.completed,
+              progressSeasonNum: prog.seasonNum,
+              progressEpisodeNum: prog.episodeNum,
+              progressEpisodeId: prog.episodeId
+            };
+          });
+      setChannels(enriched);
     }
   }, [historyRevision, progressRevision, selectedCategory, mediaType, activePlaylist?.id, settings.activePlaylistId]);
+
+  const handleRemoveHistoryItem = useCallback((streamId: string) => {
+    const effectivePlId = activePlaylist?.id || settings.activePlaylistId || 'default';
+    const typeToLoad = mediaType === 'favorites' ? 'live' : mediaType;
+    const histType = (typeToLoad === 'movie' || typeToLoad === 'series') ? typeToLoad : 'live';
+    const cleanTarget = cleanVodEntityId(streamId, effectivePlId);
+    removeFromWatchHistory(histType, cleanTarget, effectivePlId);
+    setChannels(prev => prev.filter(c => {
+      const cid = cleanVodEntityId((c as any).series_id || c.stream_id || (c as any).id, effectivePlId);
+      const sid = cleanVodEntityId(c.stream_id || (c as any).id, effectivePlId);
+      return cid !== cleanTarget && sid !== cleanTarget;
+    }));
+    setHistoryRevision(r => r + 1);
+    setProgressRevision(r => r + 1);
+  }, [mediaType, activePlaylist?.id, settings.activePlaylistId]);
 
   const handleLoadMoreCategoryChannels = useCallback(async () => {
     if (!categoryHasMore || loadingMoreRef.current) return;
@@ -2484,6 +2563,28 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
       return () => clearTimeout(timer);
     }
   }, [externalLaunchOpen, movieDetailsModal]);
+
+  useEffect(() => {
+    if (!historyResumeModal) return;
+    const timer = setTimeout(() => {
+      const target =
+        document.querySelector<HTMLElement>('[data-tv-modal="history-action"][data-history-primary="true"]') ||
+        document.querySelector<HTMLElement>('[data-tv-modal="history-action"]');
+      if (target) setTVFocus(target, { scroll: false });
+    }, 45);
+    return () => clearTimeout(timer);
+  }, [historyResumeModal]);
+
+  useEffect(() => {
+    if (!confirmClearHistoryModal) return;
+    const timer = setTimeout(() => {
+      const target =
+        document.querySelector<HTMLElement>('[data-tv-modal="clear-history"][data-clear-confirm="true"]') ||
+        document.querySelector<HTMLElement>('[data-tv-modal="clear-history"]');
+      if (target) setTVFocus(target, { scroll: false });
+    }, 45);
+    return () => clearTimeout(timer);
+  }, [confirmClearHistoryModal]);
 
   // D-Pad TV Remote Control Navigation States & Preview Refs
   const tvFocusedPane = useRef<'categories' | 'channels' | 'header' | 'player' | 'player-controls' | 'multiview'>('categories');
@@ -2983,10 +3084,22 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
   const prevReorderTargetIdRef = useRef<string | null>(null);
 
   useEffect(() => {
-    const hasActiveModal = !!(externalLaunchModal || showOcr || showPinModal || showRemoteHelp || showOverlayChannelDrawer || movieDetailsModal || reorderTarget || showEpgGrid || showEpgTimeline || showAudioMenu || showSubMenu || showQualityMenu || isFullscreen);
+    const hasActiveModal = !!(externalLaunchModal || historyResumeModal || confirmClearHistoryModal || showOcr || showPinModal || showRemoteHelp || showOverlayChannelDrawer || movieDetailsModal || reorderTarget || showEpgGrid || showEpgTimeline || showAudioMenu || showSubMenu || showQualityMenu || isFullscreen);
     const priority = hasActiveModal ? BackPriority.MODAL : BackPriority.VIEW;
 
     const unregister = pushBackHandler(() => {
+      if (confirmClearHistoryModal) {
+        setConfirmClearHistoryModal(false);
+        return true;
+      }
+      if (historyResumeModal) {
+        setHistoryResumeModal(null);
+        setTimeout(() => {
+          tvFocusedPane.current = 'channels';
+          focusChannelAtIdx(tvFocusedChannelIndex.current);
+        }, 30);
+        return true;
+      }
       if (externalLaunchModal) {
         setExternalLaunchModal(null);
         setTimeout(() => {
@@ -3091,7 +3204,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
 
     return unregister;
   }, [
-    externalLaunchModal, showOcr, showPinModal, showRemoteHelp, showOverlayChannelDrawer, reorderTarget,
+    externalLaunchModal, historyResumeModal, confirmClearHistoryModal, showOcr, showPinModal, showRemoteHelp, showOverlayChannelDrawer, reorderTarget,
     showMultiViewMenu, multiViewActive, multiViewFullSplit, setMultiViewFullSplitPersist, multiViewFullscreenSlot, multiViewPickingSlot, selectedSlotIndex, movieDetailsModal, showEpgGrid, showEpgTimeline, showAudioMenu,
     showSubMenu, showQualityMenu, isFullscreen, activeVodPlayer, mediaType, onBack
   ]);
@@ -3715,7 +3828,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
       const isReorderShortcut = key === 'F3' || key === 'Yellow' || code === 114 || code === 405 ||
                                 key === 'm' || key === 'M' || key === 'r' || key === 'Menu' || code === 82 ||
                                 key === 'ContextMenu' || key === 'Guide' || code === 457;
-      if (isReorderShortcut && !externalLaunchModal && !reorderTarget && !movieDetailsModal && !isFullscreen && !activeVodPlayer) {
+      if (isReorderShortcut && !externalLaunchModal && !historyResumeModal && !confirmClearHistoryModal && !reorderTarget && !movieDetailsModal && !isFullscreen && !activeVodPlayer) {
         const activeEl = getCurrentTVFocus();
         if (activeEl) {
           const isCat = activeEl.getAttribute('data-tv-pane') === 'categories';
@@ -3744,6 +3857,54 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
             }
           }
         }
+      }
+
+      if (confirmClearHistoryModal) {
+        const modalBtns = Array.from(document.querySelectorAll<HTMLElement>('[data-tv-modal="clear-history"]'));
+        if (modalBtns.length > 0) {
+          const currentEl = getCurrentTVFocus() || (document.activeElement as HTMLElement);
+          const activeIdx = modalBtns.indexOf(currentEl);
+          const cur = activeIdx >= 0 ? activeIdx : 0;
+          if (key === 'ArrowRight' || code === 39 || code === 22 || key === 'ArrowDown' || code === 40 || code === 20) {
+            e.preventDefault();
+            e.stopPropagation();
+            setTVFocus(modalBtns[Math.min(modalBtns.length - 1, cur + 1)], { scroll: false });
+          } else if (key === 'ArrowLeft' || code === 37 || code === 21 || key === 'ArrowUp' || code === 38 || code === 19) {
+            e.preventDefault();
+            e.stopPropagation();
+            setTVFocus(modalBtns[Math.max(0, cur - 1)], { scroll: false });
+          } else if (key === 'Enter' || code === 13 || key === 'Select' || code === 23) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (e.repeat || isLongPressModalGraceActive()) return;
+            modalBtns[cur]?.click();
+          }
+        }
+        return;
+      }
+
+      if (historyResumeModal) {
+        const modalBtns = Array.from(document.querySelectorAll<HTMLElement>('[data-tv-modal="history-action"]'));
+        if (modalBtns.length > 0) {
+          const currentEl = getCurrentTVFocus() || (document.activeElement as HTMLElement);
+          const activeIdx = modalBtns.indexOf(currentEl);
+          const cur = activeIdx >= 0 ? activeIdx : 0;
+          if (key === 'ArrowDown' || code === 40 || code === 20 || key === 'ArrowRight' || code === 39 || code === 22) {
+            e.preventDefault();
+            e.stopPropagation();
+            setTVFocus(modalBtns[Math.min(modalBtns.length - 1, cur + 1)], { scroll: false });
+          } else if (key === 'ArrowUp' || code === 38 || code === 19 || key === 'ArrowLeft' || code === 37 || code === 21) {
+            e.preventDefault();
+            e.stopPropagation();
+            setTVFocus(modalBtns[Math.max(0, cur - 1)], { scroll: false });
+          } else if (key === 'Enter' || code === 13 || key === 'Select' || code === 23) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (e.repeat || isLongPressModalGraceActive()) return;
+            modalBtns[cur]?.click();
+          }
+        }
+        return;
       }
 
       if (externalLaunchModal) {
@@ -3782,6 +3943,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
           const isInsideDialog = !!(currentEl && modalFocusables.includes(currentEl));
 
           const closeBtn = modalFocusables.find(el => el.getAttribute('data-modal-role') === 'close') || null;
+          const seriesResumeBtn = modalFocusables.find(el => el.getAttribute('data-modal-role') === 'series-resume') || null;
           const seasonTabs = modalFocusables.filter(el => el.hasAttribute('data-season-tab'));
           const activeSeason =
             seasonTabs.find(el => el.getAttribute('data-season-active') === 'true') ||
@@ -3790,16 +3952,17 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
           const episodeItems = modalFocusables.filter(el => el.hasAttribute('data-episode-item'));
           const footerBtns = modalFocusables.filter(el => {
             const role = el.getAttribute('data-modal-role');
-            return role === 'play' || role === 'favorite';
+            return role === 'play' || role === 'restart' || role === 'favorite';
           });
 
           const isCloseBtn = currentEl === closeBtn;
+          const isSeriesResumeBtn = currentEl === seriesResumeBtn;
           const isSeasonTab = !!currentEl?.hasAttribute('data-season-tab');
           const isEpisodeItem = !!currentEl?.hasAttribute('data-episode-item');
           const isFooterBtn = !!(currentEl && footerBtns.includes(currentEl));
 
           if (!isInsideDialog) {
-            const fallback = footerBtns[0] || activeSeason || episodeItems[0] || closeBtn || modalFocusables[0];
+            const fallback = footerBtns[0] || seriesResumeBtn || activeSeason || episodeItems[0] || closeBtn || modalFocusables[0];
             if (fallback) setTVFocus(fallback, { scroll: false });
             e.preventDefault();
             e.stopPropagation();
@@ -3810,6 +3973,14 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
             e.preventDefault();
             e.stopPropagation();
             if (isCloseBtn) {
+              const target = seriesResumeBtn || activeSeason || episodeItems[0] || footerBtns[0];
+              if (target) {
+                setTVFocus(target, { scroll: false });
+                if (target.hasAttribute('data-season-tab')) {
+                  scrollModalItemIntoContainer(detailsSeasonsScrollRef.current, target, 'x');
+                }
+              }
+            } else if (isSeriesResumeBtn) {
               const target = activeSeason || episodeItems[0] || footerBtns[0];
               if (target) {
                 setTVFocus(target, { scroll: false });
@@ -3847,6 +4018,8 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
               } else if (activeSeason) {
                 setTVFocus(activeSeason, { scroll: false });
                 scrollModalItemIntoContainer(detailsSeasonsScrollRef.current, activeSeason, 'x');
+              } else if (seriesResumeBtn) {
+                setTVFocus(seriesResumeBtn, { scroll: false });
               } else if (closeBtn) {
                 setTVFocus(closeBtn, { scroll: false });
               }
@@ -3859,10 +4032,18 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
               } else if (activeSeason) {
                 setTVFocus(activeSeason, { scroll: false });
                 scrollModalItemIntoContainer(detailsSeasonsScrollRef.current, activeSeason, 'x');
+              } else if (seriesResumeBtn) {
+                setTVFocus(seriesResumeBtn, { scroll: false });
               } else if (closeBtn) {
                 setTVFocus(closeBtn, { scroll: false });
               }
-            } else if (isSeasonTab && closeBtn) {
+            } else if (isSeasonTab) {
+              if (seriesResumeBtn) {
+                setTVFocus(seriesResumeBtn, { scroll: false });
+              } else if (closeBtn) {
+                setTVFocus(closeBtn, { scroll: false });
+              }
+            } else if (isSeriesResumeBtn && closeBtn) {
               setTVFocus(closeBtn, { scroll: false });
             }
           } else if (key === 'ArrowRight' || code === 39 || code === 22) {
@@ -4117,8 +4298,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
             catItem &&
             catItem.category_id !== '__all__' &&
             catItem.category_id !== 'favorites' &&
-            catItem.category_id !== WATCH_HISTORY_CAT_ID &&
-            catItem.category_id !== CONTINUE_WATCHING_CAT_ID
+            catItem.category_id !== WATCH_HISTORY_CAT_ID
           );
           if (canReorderCat && catItem) {
             if (!e.repeat) {
@@ -4129,7 +4309,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
                 okCatLongPressFiredRef.current = true;
                 markLongPressModalOpened(700);
                 const realCats = curCats.filter(
-                  c => c.category_id !== '__all__' && c.category_id !== 'favorites' && c.category_id !== WATCH_HISTORY_CAT_ID && c.category_id !== CONTINUE_WATCHING_CAT_ID
+                  c => c.category_id !== '__all__' && c.category_id !== 'favorites' && c.category_id !== WATCH_HISTORY_CAT_ID
                 );
                 const realIdx = Math.max(0, realCats.findIndex(c => c.category_id === catItem.category_id));
                 setReorderTarget({
@@ -4398,7 +4578,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
         okCatPressTimerRef.current = null;
       }
     };
-  }, [isRtl, mediaType, settings.viewMode, onBack, showPinModal, showEpgGrid, showEpgTimeline, showAudioMenu, showSubMenu, showQualityMenu, reorderTarget, activeVodPlayer, movieDetailsModal, externalLaunchModal, isFullscreen, showControls, toggleControlsVisibility, multiViewActive, multiViewFullSplit, multiViewFullscreenSlot, multiViewPickingSlot, selectedSlotIndex]);
+  }, [isRtl, mediaType, settings.viewMode, onBack, showPinModal, showEpgGrid, showEpgTimeline, showAudioMenu, showSubMenu, showQualityMenu, reorderTarget, activeVodPlayer, movieDetailsModal, externalLaunchModal, historyResumeModal, confirmClearHistoryModal, isFullscreen, showControls, toggleControlsVisibility, multiViewActive, multiViewFullSplit, multiViewFullscreenSlot, multiViewPickingSlot, selectedSlotIndex]);
 
   const effectivePlaylistId = activePlaylist?.id || playlistId;
 
@@ -4528,7 +4708,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
       setCategories(prev => {
         const favEntries = prev.filter(c => c.category_id === 'favorites');
         const realCats = prev.filter(
-          c => c.category_id !== 'favorites' && c.category_id !== WATCH_HISTORY_CAT_ID && c.category_id !== CONTINUE_WATCHING_CAT_ID
+          c => c.category_id !== 'favorites' && c.category_id !== WATCH_HISTORY_CAT_ID
         );
         const fromIdx = realCats.findIndex(c => c.category_id === id);
         if (fromIdx === -1) return prev;
@@ -4599,9 +4779,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
               selectedCategory === 'favorites' ||
               selectedCategory === 'FAVORITES_INTERNAL';
 
-            const isSynthetic =
-              selectedCategory === WATCH_HISTORY_CAT_ID ||
-              selectedCategory === CONTINUE_WATCHING_CAT_ID;
+            const isSynthetic = selectedCategory === WATCH_HISTORY_CAT_ID;
 
             if (!isSynthetic) {
               const categoryKey = isFavorites
@@ -4689,9 +4867,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
       selectedCategory === 'favorites' ||
       selectedCategory === 'FAVORITES_INTERNAL';
 
-    const isSynthetic =
-      selectedCategory === WATCH_HISTORY_CAT_ID ||
-      selectedCategory === CONTINUE_WATCHING_CAT_ID;
+    const isSynthetic = selectedCategory === WATCH_HISTORY_CAT_ID;
 
     if (mediaType !== 'live' || isSynthetic) return incomingChs;
 
@@ -5191,8 +5367,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
         selectedCategory === 'FAVORITES_INTERNAL' ||
         selectedCategory === 'favorites' ||
         selectedCategory === 'recent' ||
-        selectedCategory === WATCH_HISTORY_CAT_ID ||
-        selectedCategory === CONTINUE_WATCHING_CAT_ID
+        selectedCategory === WATCH_HISTORY_CAT_ID
       ) return;
       
       // Skip network fallback whenever IndexedDB already returned items for this category
@@ -5288,11 +5463,6 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
     return getWatchHistory(tType as 'live' | 'movie' | 'series', effectivePlaylistId).length;
   }, [mediaType, effectivePlaylistId, historyRevision]);
 
-  const continueWatchingCount = useMemo(() => {
-    if (mediaType !== 'movie' && mediaType !== 'series') return 0;
-    return getContinueWatchingItems(mediaType, effectivePlaylistId, getWatchHistory(mediaType, effectivePlaylistId)).length;
-  }, [mediaType, effectivePlaylistId, progressRevision, historyRevision]);
-
   const visibleCategories = useMemo(() => {
     const seen = new Set<string>();
     const cleanCats = categories.filter(cat => {
@@ -5335,18 +5505,8 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
       count: watchHistoryCount
     };
 
-    const continueCat: ParsedCategory = {
-      category_id: CONTINUE_WATCHING_CAT_ID,
-      category_name: isRtl ? 'Watch It (متابعة المشاهدة)' : 'Watch It (Continue Watching)',
-      count: continueWatchingCount
-    };
-
     if (mediaType === 'movie' || mediaType === 'series') {
-      const specialCats: ParsedCategory[] = [continueCat];
-      if (watchHistoryCount > 0 || selectedCategory === WATCH_HISTORY_CAT_ID) {
-        specialCats.push(historyCat);
-      }
-      return [allCat, ...specialCats, ...cleanCats];
+      return [allCat, historyCat, ...cleanCats];
     }
 
     // Live TV: Favorites (if any) at top, then channel categories (omitting «الجميع» only from Live as requested)
@@ -5364,7 +5524,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
     }
 
     return [allCat, historyCat, ...cleanCats];
-  }, [categories, hiddenSet, favorites.length, mediaType, settings.language, watchHistoryCount, continueWatchingCount, selectedCategory]);
+  }, [categories, hiddenSet, favorites.length, mediaType, settings.language, watchHistoryCount]);
 
   visibleCategoriesRef.current = visibleCategories;
 
@@ -5382,7 +5542,6 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
     const isLiveHiddenEnabled =
       (mediaType === 'live' || mediaType === 'favorites') &&
       selectedCategory !== WATCH_HISTORY_CAT_ID &&
-      selectedCategory !== CONTINUE_WATCHING_CAT_ID &&
       hiddenChannelKeys.size > 0;
 
     if (categorySearchMatches !== null && search.trim()) {
@@ -5396,7 +5555,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
 
     let result: ParsedChannel[] = [];
     
-    if (selectedCategory === WATCH_HISTORY_CAT_ID || selectedCategory === CONTINUE_WATCHING_CAT_ID) {
+    if (selectedCategory === WATCH_HISTORY_CAT_ID) {
       result = channels;
     } else if (selectedCategory === 'favorites' || selectedCategory === 'FAVORITES_INTERNAL' || mediaType === 'favorites') {
       if (mediaType === 'movie' || mediaType === 'series') {
@@ -5451,7 +5610,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
       result = result.filter(ch => (ch.name || '').toLowerCase().includes(query));
     }
 
-    if (result.length === 0 && !query && mediaType !== 'favorites' && selectedCategory !== 'FAVORITES_INTERNAL' && !targetCategory && selectedCategory !== WATCH_HISTORY_CAT_ID && selectedCategory !== CONTINUE_WATCHING_CAT_ID) {
+    if (result.length === 0 && !query && mediaType !== 'favorites' && selectedCategory !== 'FAVORITES_INTERNAL' && !targetCategory && selectedCategory !== WATCH_HISTORY_CAT_ID) {
       if (channels.length > 0) {
         result = channels;
       }
@@ -5461,7 +5620,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
       result = result.filter(ch => !isSingleChannelHidden(ch, hiddenChannelKeys, effectivePlaylistId, activePlaylist?.type));
     }
 
-    if (selectedCategory === WATCH_HISTORY_CAT_ID || selectedCategory === CONTINUE_WATCHING_CAT_ID) {
+    if (selectedCategory === WATCH_HISTORY_CAT_ID) {
       return result;
     }
 
@@ -5741,16 +5900,17 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
     }
 
     if (mediaType === 'movie' || mediaType === 'series') {
-      if (selectedCategory === CONTINUE_WATCHING_CAT_ID) {
+      if (selectedCategory === WATCH_HISTORY_CAT_ID) {
         const effPlId = activePlaylist?.id || settings.activePlaylistId || 'default';
+        const entityId = cleanVodEntityId((ch as any).series_id || ch.stream_id || (ch as any).id, effPlId);
         const prog = mediaType === 'series'
-          ? getSeriesLastUnfinishedEpisode(effPlId, cleanVodEntityId((ch as any).series_id || ch.stream_id, effPlId))
-          : getVodProgress({ mediaType: 'movie', playlistId: effPlId, streamId: cleanVodEntityId(ch.stream_id, effPlId) });
+          ? getSeriesLastUnfinishedEpisode(effPlId, entityId)
+          : getVodProgress({ mediaType: 'movie', playlistId: effPlId, streamId: entityId });
 
-        if (prog && prog.positionSec >= MIN_RESUME_POSITION_SEC && !prog.completed) {
-          watchItModalOpenedAtRef.current = Date.now();
+        if (prog && !prog.completed && prog.positionSec >= MIN_RESUME_POSITION_SEC) {
+          historyModalOpenedAtRef.current = Date.now();
           markLongPressModalOpened(400);
-          setWatchItResumeModal({ channel: ch, progress: prog });
+          setHistoryResumeModal({ channel: ch, progress: prog });
           return;
         }
       }
@@ -5780,7 +5940,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
       setActivePlayingMovie(ch);
       addToRecents(ch);
     }
-  }, [mediaType, settings.useExternalPlayer, selectedChannel?.stream_id, activeVodPlayer, handleOpenFullscreen, multiViewActive, assignChannelToMultiView, syncFocusedChannelIdx]);
+  }, [mediaType, selectedCategory, activePlaylist?.id, settings.activePlaylistId, settings.useExternalPlayer, selectedChannel?.stream_id, activeVodPlayer, handleOpenFullscreen, multiViewActive, assignChannelToMultiView, syncFocusedChannelIdx]);
 
   useEffect(() => {
     handleHighlightChannelRef.current = handleHighlightChannel;
@@ -6134,7 +6294,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
   const isVodGridMode = mediaType === 'movie' || mediaType === 'series';
 
   const realLiveCats = useMemo(
-    () => visibleCategories.filter(c => c.category_id !== '__all__' && c.category_id !== 'favorites' && c.category_id !== WATCH_HISTORY_CAT_ID && c.category_id !== CONTINUE_WATCHING_CAT_ID),
+    () => visibleCategories.filter(c => c.category_id !== '__all__' && c.category_id !== 'favorites' && c.category_id !== WATCH_HISTORY_CAT_ID),
     [visibleCategories]
   );
 
@@ -6145,7 +6305,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
 
   const handleReorderCategory = useCallback((item: any) => {
     const targetId = item.id || item.category_id;
-    if (targetId === '__all__' || targetId === WATCH_HISTORY_CAT_ID || targetId === CONTINUE_WATCHING_CAT_ID || targetId === 'favorites') return;
+    if (targetId === '__all__' || targetId === WATCH_HISTORY_CAT_ID || targetId === 'favorites') return;
     markLongPressModalOpened(700);
     const realIdx = Math.max(0, realLiveCats.findIndex(c => c.category_id === targetId));
     const targetName = item.name || item.category_name || 'Category';
@@ -6324,9 +6484,9 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
 
   const handleVodPlaybackStarted = useCallback((playedMedia: any) => {
     if (mediaType === 'series') {
-      const seriesTarget = activeSeriesParentRef.current || playedMedia || activeVodPlayer;
-      if (seriesTarget?.stream_id) {
-        addToWatchHistory('series', seriesTarget, effectivePlaylistId);
+      const seriesEntry = normalizeSeriesHistoryEntry(playedMedia || activeVodPlayer, effectivePlaylistId);
+      if (seriesEntry?.stream_id) {
+        addToWatchHistory('series', seriesEntry, effectivePlaylistId);
       }
     } else {
       const movieTarget = playedMedia || activeVodPlayer;
@@ -6334,7 +6494,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
         addToWatchHistory('movie', movieTarget, effectivePlaylistId);
       }
     }
-  }, [mediaType, activeVodPlayer, effectivePlaylistId]);
+  }, [mediaType, activeVodPlayer, effectivePlaylistId, normalizeSeriesHistoryEntry]);
 
   const rawPageScale = (mediaType === 'live' || mediaType === 'favorites' ? (settings.livePageScale ?? 100) : (settings.vodPageScale ?? 100)) / 100;
   const pageScale = (isViewingFullscreen || isMultiViewSlotFullscreen || (multiViewActive && multiViewFullSplit)) ? 1 : rawPageScale;
@@ -6551,6 +6711,20 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
             </div>
 
             <div className="flex items-center gap-2">
+              {(mediaType === 'movie' || mediaType === 'series') && selectedCategory === WATCH_HISTORY_CAT_ID && filteredChannels.length > 0 && (
+                <button
+                  type="button"
+                  data-tv-focusable="true"
+                  tabIndex={0}
+                  onClick={() => setConfirmClearHistoryModal(true)}
+                  className="px-2 py-1 rounded-lg bg-red-500/15 hover:bg-red-500/30 border border-red-500/30 text-red-300 hover:text-white text-[10px] sm:text-xs font-medium flex items-center gap-1 transition-colors outline-none cursor-pointer"
+                  title={t('clear_history')}
+                >
+                  <Trash2 size={12} />
+                  <span>{t('clear_history')}</span>
+                </button>
+              )}
+
               {(mediaType === 'movie' || mediaType === 'series') && (
                 <div className="relative flex items-center bg-transparent border-0 ring-0 shadow-none">
                   <button
@@ -6622,11 +6796,9 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
               emptyMessage={
                 selectedCategory === WATCH_HISTORY_CAT_ID
                   ? t('watch_history_empty')
-                  : selectedCategory === CONTINUE_WATCHING_CAT_ID
-                    ? t('continue_watching_empty')
-                    : undefined
+                  : undefined
               }
-              hasMore={selectedCategory !== WATCH_HISTORY_CAT_ID && selectedCategory !== CONTINUE_WATCHING_CAT_ID && !recentChannelItems && !search.trim() && categoryHasMore}
+              hasMore={selectedCategory !== WATCH_HISTORY_CAT_ID && !recentChannelItems && !search.trim() && categoryHasMore}
               onLoadMore={handleLoadMoreCategoryChannels}
               onColumnCountChange={handleColumnCountChange}
               onFocusChannel={handleFocusChannel}
@@ -6634,8 +6806,9 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
               onSelectChannel={handleChannelClick}
               onDoubleClickChannel={handleOpenFullscreen}
               onToggleFavorite={toggleFavorite}
-              onReorderChannel={mediaType === 'live' && selectedCategory !== WATCH_HISTORY_CAT_ID && selectedCategory !== CONTINUE_WATCHING_CAT_ID ? handleReorderChannel : undefined}
+              onReorderChannel={mediaType === 'live' && selectedCategory !== WATCH_HISTORY_CAT_ID ? handleReorderChannel : undefined}
               isFullscreen={isViewingFullscreen}
+              onRemoveHistoryItem={selectedCategory === WATCH_HISTORY_CAT_ID ? handleRemoveHistoryItem : undefined}
             />
             )}
           </div>
@@ -7059,6 +7232,50 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
                 {/* 3. Independently Scrollable Seasons & Episodes Area (Series Only) */}
                 {hasSeasonsSection && (
                   <div className="flex-1 min-h-0 flex flex-col border-t border-white/10 pt-1.5 overflow-hidden">
+                    {lastUnfinishedEp && unfinishedEpisodeObj && (
+                      <div className="shrink-0 mb-1.5">
+                        <button
+                          type="button"
+                          data-tv-focusable="true"
+                          data-tv-modal="details"
+                          data-modal-role="series-resume"
+                          tabIndex={0}
+                          onClick={() => {
+                            if (!activeSeriesParentRef.current && movieDetailsModal) {
+                              activeSeriesParentRef.current = movieDetailsModal;
+                            }
+                            setSelectedChannel(unfinishedEpisodeObj);
+                            setActivePlayingMovie(unfinishedEpisodeObj);
+                            if (settings.useExternalPlayer) {
+                              void launchExternalPlayer(
+                                unfinishedEpisodeObj.url,
+                                unfinishedEpisodeObj,
+                                'series',
+                                Math.round(lastUnfinishedEp.positionSec * 1000)
+                              ).then((opened) => {
+                                if (opened) setMovieDetailsModal(null);
+                              });
+                            } else {
+                              setVodResumeOverride({ mode: 'resume', positionSec: lastUnfinishedEp.positionSec });
+                              setActiveVodPlayer(unfinishedEpisodeObj);
+                              setMovieDetailsModal(null);
+                            }
+                          }}
+                          className="w-full px-3 py-1.5 rounded-xl achour-glossy-pill hover:brightness-110 text-xs font-medium flex items-center justify-between gap-2 transition-all outline-none cursor-pointer"
+                        >
+                          <span className="flex items-center gap-1.5 truncate">
+                            <Play size={13} className="fill-current shrink-0" />
+                            <span className="truncate">
+                              {t('continue_watching')} • S{lastUnfinishedEp.seasonNum || (unfinishedEpisodeObj as any).season || 1} E{lastUnfinishedEp.episodeNum || (unfinishedEpisodeObj as any).episode || 1}
+                            </span>
+                          </span>
+                          <span className="font-sans tabular-nums text-[11px] shrink-0">
+                            {formatPlaybackClock(lastUnfinishedEp.positionSec)}
+                          </span>
+                        </button>
+                      </div>
+                    )}
+
                     {/* Fixed Seasons Header & Tabs (Compact & elevated) */}
                     <div className="shrink-0 flex items-center gap-2.5 pb-1.5">
                       <h3 className="text-[11px] sm:text-xs font-semibold uppercase tracking-wider shrink-0 achour-glossy-title">
@@ -7207,55 +7424,101 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
                 {mediaType !== 'series' && (
                 <div className="pt-2.5 mt-1 border-t border-white/10 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
                   {mediaType === 'movie' && hasMovieResume && movieProgress ? (
-                    <button
-                      data-tv-focusable="true"
-                      data-tv-modal="details"
-                      data-tv-play-now="true"
-                      data-modal-role="play"
-                      tabIndex={0}
-                      onClick={() => {
-                        setSelectedChannel(movieDetailsModal);
-                        setActivePlayingMovie(movieDetailsModal);
-                        if (settings.useExternalPlayer) {
-                          void launchExternalPlayer(movieDetailsModal.url, movieDetailsModal, 'movie').then((opened) => {
-                            if (opened) setMovieDetailsModal(null);
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        data-tv-focusable="true"
+                        data-tv-modal="details"
+                        data-tv-play-now="true"
+                        data-modal-role="play"
+                        tabIndex={0}
+                        onClick={() => {
+                          setSelectedChannel(movieDetailsModal);
+                          setActivePlayingMovie(movieDetailsModal);
+                          if (settings.useExternalPlayer) {
+                            void launchExternalPlayer(
+                              movieDetailsModal.url,
+                              movieDetailsModal,
+                              'movie',
+                              Math.round(movieProgress.positionSec * 1000)
+                            ).then((opened) => {
+                              if (opened) setMovieDetailsModal(null);
+                            });
+                          } else {
+                            setVodResumeOverride({ mode: 'resume', positionSec: movieProgress.positionSec });
+                            setActiveVodPlayer(movieDetailsModal);
+                            setMovieDetailsModal(null);
+                          }
+                        }}
+                        className="px-4 py-1.5 achour-glossy-pill hover:brightness-110 rounded-lg text-xs sm:text-sm font-medium flex items-center justify-center gap-1.5 focus:outline-none transition-all cursor-pointer"
+                      >
+                        <Play size={14} className="fill-current" />
+                        <span>{t('continue_watching')}</span>
+                        <span className="font-sans tabular-nums text-[11px] opacity-90">
+                          ({formatPlaybackClock(movieProgress.positionSec)})
+                        </span>
+                      </button>
+                      <button
+                        data-tv-focusable="true"
+                        data-tv-modal="details"
+                        data-modal-role="restart"
+                        tabIndex={0}
+                        onClick={() => {
+                          clearVodProgress({
+                            mediaType: 'movie',
+                            playlistId: effectivePlaylistId,
+                            streamId: movieCleanId
                           });
-                        } else {
-                          setVodResumeOverride({ mode: 'prompt' });
-                          setActiveVodPlayer(movieDetailsModal);
-                          setMovieDetailsModal(null);
-                        }
-                      }}
-                      className="px-4 py-1.5 achour-glossy-pill hover:brightness-110 rounded-lg text-xs sm:text-sm font-medium flex items-center justify-center gap-1.5 focus:outline-none transition-all cursor-pointer"
-                    >
-                      <Play size={14} className="fill-current" />
-                      <span>{isRtl ? 'تشغيل' : 'Play'}</span>
-                    </button>
+                          setSelectedChannel(movieDetailsModal);
+                          setActivePlayingMovie(movieDetailsModal);
+                          if (settings.useExternalPlayer) {
+                            void launchExternalPlayer(movieDetailsModal.url, movieDetailsModal, 'movie', 0).then((opened) => {
+                              if (opened) setMovieDetailsModal(null);
+                            });
+                          } else {
+                            setVodResumeOverride({ mode: 'restart', positionSec: 0 });
+                            setActiveVodPlayer(movieDetailsModal);
+                            setMovieDetailsModal(null);
+                          }
+                        }}
+                        className="px-3 py-1.5 bg-white/[0.08] hover:bg-white/15 border border-white/15 text-zinc-200 rounded-lg text-xs sm:text-sm font-medium flex items-center justify-center gap-1.5 focus:outline-none transition-all cursor-pointer"
+                      >
+                        <RotateCcw size={13} />
+                        <span>{isRtl ? 'بدء من البداية' : 'Start Over'}</span>
+                      </button>
+                    </div>
                   ) : mediaType === 'movie' ? (
-                    <button
-                      data-tv-focusable="true"
-                      data-tv-modal="details"
-                      data-tv-play-now="true"
-                      data-modal-role="play"
-                      tabIndex={0}
-                      onClick={() => {
-                        setSelectedChannel(movieDetailsModal);
-                        setActivePlayingMovie(movieDetailsModal);
-                        if (settings.useExternalPlayer) {
-                          void launchExternalPlayer(movieDetailsModal.url, movieDetailsModal, 'movie').then((opened) => {
-                            if (opened) setMovieDetailsModal(null);
-                          });
-                        } else {
-                          setVodResumeOverride({ mode: 'prompt' });
-                          setActiveVodPlayer(movieDetailsModal);
-                          setMovieDetailsModal(null);
-                        }
-                      }}
-                      className="px-4 py-1.5 achour-glossy-pill hover:brightness-110 rounded-lg text-xs sm:text-sm font-medium uppercase tracking-wider flex items-center justify-center gap-1.5 focus:outline-none transition-all cursor-pointer"
-                    >
-                      <Play size={14} className="fill-current" />
-                      <span>{isRtl ? 'تشغيل' : 'Play'}</span>
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        data-tv-focusable="true"
+                        data-tv-modal="details"
+                        data-tv-play-now="true"
+                        data-modal-role="play"
+                        tabIndex={0}
+                        onClick={() => {
+                          setSelectedChannel(movieDetailsModal);
+                          setActivePlayingMovie(movieDetailsModal);
+                          if (settings.useExternalPlayer) {
+                            void launchExternalPlayer(movieDetailsModal.url, movieDetailsModal, 'movie').then((opened) => {
+                              if (opened) setMovieDetailsModal(null);
+                            });
+                          } else {
+                            setVodResumeOverride({ mode: movieProgress?.completed ? 'restart' : 'prompt', positionSec: 0 });
+                            setActiveVodPlayer(movieDetailsModal);
+                            setMovieDetailsModal(null);
+                          }
+                        }}
+                        className="px-4 py-1.5 achour-glossy-pill hover:brightness-110 rounded-lg text-xs sm:text-sm font-medium uppercase tracking-wider flex items-center justify-center gap-1.5 focus:outline-none transition-all cursor-pointer"
+                      >
+                        <Play size={14} className="fill-current" />
+                        <span>{isRtl ? 'تشغيل' : 'Play'}</span>
+                      </button>
+                      {movieProgress?.completed && (
+                        <span className="px-2 py-1 rounded-lg bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-xs font-medium flex items-center gap-1">
+                          <Check size={12} />
+                          <span>{isRtl ? 'تمت المشاهدة' : 'Watched'}</span>
+                        </span>
+                      )}
+                    </div>
                   ) : (
                     <div />
                   )}
@@ -7295,7 +7558,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
             currentIndex={reorderTarget.index}
             maxPosition={
               reorderTarget.type === 'category'
-                ? visibleCategories.filter(c => c.category_id !== 'favorites' && c.category_id !== WATCH_HISTORY_CAT_ID && c.category_id !== CONTINUE_WATCHING_CAT_ID).length
+                ? visibleCategories.filter(c => c.category_id !== 'favorites' && c.category_id !== WATCH_HISTORY_CAT_ID).length
                 : (filteredChannelsRef.current?.length || filteredChannels.length)
             }
             language={settings.language}
@@ -7659,11 +7922,12 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
         document.body
       )}
 
-      {/* Watch It / Continue Watching Action Modal */}
+      {/* History Continue Watching Action Modal */}
       {typeof document !== 'undefined' && createPortal(
         <AnimatePresence>
-          {watchItResumeModal && (() => {
-            const { channel, progress } = watchItResumeModal;
+          {historyResumeModal && (() => {
+            const { channel, progress } = historyResumeModal;
+            if (!progress) return null;
             const isSeriesItem = mediaType === 'series';
             const posSec = progress.positionSec;
             const durSec = progress.durationSec;
@@ -7672,10 +7936,10 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
             const posterSrc = channel.stream_icon || channel.cover || channel.logo;
             const epSubtitle = isSeriesItem && progress.seasonNum && progress.episodeNum
               ? `${isRtl ? 'الموسم' : 'Season'} ${progress.seasonNum} • ${isRtl ? 'الحلقة' : 'Episode'} ${progress.episodeNum}${progress.episodeTitle ? ` • ${progress.episodeTitle}` : ''}`
-              : (channel.category_name && channel.category_name !== 'Watch It' ? channel.category_name : '');
+              : (channel.category_name || '');
 
             const handleContinueWatching = () => {
-              setWatchItResumeModal(null);
+              setHistoryResumeModal(null);
               const effPlId = activePlaylist?.id || settings.activePlaylistId || 'default';
               if (isSeriesItem) {
                 const seriesIdClean = cleanVodEntityId((channel as any).series_id || channel.stream_id, effPlId);
@@ -7685,6 +7949,8 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
                   ...channel,
                   stream_id: epIdClean,
                   series_id: seriesIdClean,
+                  url: progress.snapshot?.mediaUrl || channel.url,
+                  container_extension: progress.snapshot?.containerExtension || channel.container_extension,
                   name: progress.episodeTitle || `${channel.name} - S${progress.seasonNum || 1} E${progress.episodeNum || 1}`,
                   season: progress.seasonNum,
                   episode: progress.episodeNum,
@@ -7711,7 +7977,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
             };
 
             const handleStartOver = () => {
-              setWatchItResumeModal(null);
+              setHistoryResumeModal(null);
               const effPlId = activePlaylist?.id || settings.activePlaylistId || 'default';
               if (isSeriesItem) {
                 const seriesIdClean = cleanVodEntityId((channel as any).series_id || channel.stream_id, effPlId);
@@ -7728,6 +7994,8 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
                   ...channel,
                   stream_id: epIdClean,
                   series_id: seriesIdClean,
+                  url: progress.snapshot?.mediaUrl || channel.url,
+                  container_extension: progress.snapshot?.containerExtension || channel.container_extension,
                   name: progress.episodeTitle || `${channel.name} - S${progress.seasonNum || 1} E${progress.episodeNum || 1}`,
                   season: progress.seasonNum,
                   episode: progress.episodeNum,
@@ -7758,6 +8026,11 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
               }
             };
 
+            const handleOpenDetailsFromHistory = () => {
+              setHistoryResumeModal(null);
+              handleOpenFullscreen(channel);
+            };
+
             return (
               <motion.div
                 initial={{ opacity: 0 }}
@@ -7766,45 +8039,45 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
                 transition={{ duration: 0.05 }}
                 dir={isRtl ? 'rtl' : 'ltr'}
                 onPointerDown={(e) => {
-                  watchItModalBackdropDownRef.current = e.target === e.currentTarget;
+                  historyModalBackdropDownRef.current = e.target === e.currentTarget;
                 }}
                 onClick={(e) => {
-                  if (isSafeBackdropClick(e, watchItModalOpenedAtRef.current || Date.now() - 400, watchItModalBackdropDownRef.current, 250)) {
-                    setWatchItResumeModal(null);
+                  if (isSafeBackdropClick(e, historyModalOpenedAtRef.current || Date.now() - 400, historyModalBackdropDownRef.current, 250)) {
+                    setHistoryResumeModal(null);
                   }
-                  watchItModalBackdropDownRef.current = false;
+                  historyModalBackdropDownRef.current = false;
                 }}
                 className="fixed inset-0 z-[130] flex items-center justify-center p-4 bg-black/75 achour-modal-backdrop select-none"
               >
                 <motion.div
                   role="dialog"
                   aria-modal="true"
-                  data-tv-modal="watch-it-action"
+                  data-tv-modal="history-action"
                   initial={{ scale: 0.95, opacity: 0 }}
                   animate={{ scale: 1, opacity: 1 }}
                   exit={{ scale: 0.95, opacity: 0 }}
                   transition={{ duration: 0.05 }}
                   onClick={(e) => e.stopPropagation()}
-                  className={`w-[min(92vw,520px)] achour-glass-modal border-gold/45 rounded-2xl p-4 sm:p-5 flex flex-col gap-4 overflow-hidden ${isRtl ? 'font-cairo text-right' : 'text-left'}`}
+                  className={`w-[min(92vw,540px)] achour-glass-modal border-gold/45 rounded-2xl p-4 sm:p-5 flex flex-col gap-4 overflow-hidden ${isRtl ? 'font-cairo text-right' : 'text-left'}`}
                 >
                   <div className={`flex items-center justify-between pb-2 border-b border-white/10 ${isRtl ? 'flex-row-reverse' : ''}`}>
                     <div className={`flex items-center gap-2.5 min-w-0 ${isRtl ? 'flex-row-reverse' : ''}`}>
                       <div className="p-2 rounded-xl bg-gold/20 text-gold shrink-0">
-                        <RotateCcw size={18} />
+                        <History size={18} />
                       </div>
                       <div className="min-w-0">
                         <h2 className="text-sm sm:text-base font-semibold uppercase tracking-wider truncate achour-glossy-title">
-                          {isRtl ? 'استئناف المشاهدة' : 'Resume Playback'}
+                          {t('continue_watching')}
                         </h2>
-                        <span className="text-[10px] sm:text-xs font-medium achour-glossy-text">Watch It</span>
+                        <span className="text-[10px] sm:text-xs font-medium achour-glossy-text">{t('watch_history')}</span>
                       </div>
                     </div>
                     <button
                       type="button"
                       data-tv-focusable="true"
-                      data-tv-modal="watch-it-action"
+                      data-tv-modal="history-action"
                       tabIndex={0}
-                      onClick={() => setWatchItResumeModal(null)}
+                      onClick={() => setHistoryResumeModal(null)}
                       className="p-1.5 text-zinc-400 hover:text-white rounded-full transition-colors outline-none shrink-0"
                     >
                       <X size={18} />
@@ -7834,7 +8107,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
                       <div className="flex items-center gap-1.5 text-xs text-zinc-300 font-normal">
                         <Clock size={13} className="text-gold shrink-0" />
                         <span>
-                          {isRtl ? `توقفت عند الدقيقة ` : `Paused at `}
+                          {isRtl ? `توقفت عند ` : `Paused at `}
                           <strong className="font-sans font-normal tabular-nums achour-glossy-text">{timeFormatted}</strong>
                         </span>
                       </div>
@@ -7846,34 +8119,128 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
                     </div>
                   </div>
 
-                  <div className={`pt-2 border-t border-white/10 flex items-center justify-end gap-3 ${isRtl ? 'flex-row-reverse' : ''}`}>
+                  <div className={`pt-2 border-t border-white/10 flex flex-wrap items-center justify-end gap-2.5 ${isRtl ? 'flex-row-reverse' : ''}`}>
                     <button
                       type="button"
                       data-tv-focusable="true"
-                      data-tv-modal="watch-it-action"
+                      data-tv-modal="history-action"
+                      data-history-primary="true"
+                      tabIndex={0}
+                      onClick={handleContinueWatching}
+                      className="flex-1 min-w-[150px] py-2.5 px-4 rounded-xl achour-glossy-pill hover:brightness-110 text-xs sm:text-sm font-medium flex items-center justify-center gap-2 transition-all outline-none cursor-pointer"
+                    >
+                      <Play size={16} className="fill-current" />
+                      <span>{t('continue_watching')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-tv-focusable="true"
+                      data-tv-modal="history-action"
                       tabIndex={0}
                       onClick={handleStartOver}
-                      className="flex-1 py-2.5 px-4 rounded-xl bg-white/[0.08] hover:bg-white/15 border border-white/15 text-zinc-200 text-xs sm:text-sm font-medium flex items-center justify-center gap-2 transition-colors outline-none cursor-pointer"
+                      className="py-2.5 px-3.5 rounded-xl bg-white/[0.08] hover:bg-white/15 border border-white/15 text-zinc-200 text-xs sm:text-sm font-medium flex items-center justify-center gap-1.5 transition-colors outline-none cursor-pointer"
                     >
-                      <RotateCcw size={15} />
+                      <RotateCcw size={14} />
                       <span>{isRtl ? 'بدء من البداية' : 'Start Over'}</span>
                     </button>
                     <button
                       type="button"
                       data-tv-focusable="true"
-                      data-tv-modal="watch-it-action"
+                      data-tv-modal="history-action"
                       tabIndex={0}
-                      onClick={handleContinueWatching}
-                      className="flex-1 py-2.5 px-4 rounded-xl achour-glossy-pill hover:brightness-110 text-xs sm:text-sm font-medium flex items-center justify-center gap-2 transition-all outline-none cursor-pointer"
+                      onClick={handleOpenDetailsFromHistory}
+                      className="py-2.5 px-3.5 rounded-xl bg-white/[0.08] hover:bg-white/15 border border-white/15 text-zinc-200 text-xs sm:text-sm font-medium flex items-center justify-center gap-1.5 transition-colors outline-none cursor-pointer"
                     >
-                      <Play size={16} className="fill-current" />
-                      <span>{isRtl ? 'استكمال المشاهدة' : 'Continue Watching'}</span>
+                      <Info size={14} />
+                      <span>{t('details')}</span>
                     </button>
                   </div>
                 </motion.div>
               </motion.div>
             );
           })()}
+        </AnimatePresence>,
+        document.body
+      )}
+
+      {/* Clear Watch History Confirmation Modal */}
+      {typeof document !== 'undefined' && createPortal(
+        <AnimatePresence>
+          {confirmClearHistoryModal && (
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.05 }}
+              dir={isRtl ? 'rtl' : 'ltr'}
+              onPointerDown={(e) => {
+                clearHistoryBackdropDownRef.current = e.target === e.currentTarget;
+              }}
+              onClick={(e) => {
+                if (clearHistoryBackdropDownRef.current && e.target === e.currentTarget) {
+                  setConfirmClearHistoryModal(false);
+                }
+                clearHistoryBackdropDownRef.current = false;
+              }}
+              className="fixed inset-0 z-[140] flex items-center justify-center p-4 bg-black/75 achour-modal-backdrop select-none"
+            >
+              <motion.div
+                role="dialog"
+                aria-modal="true"
+                initial={{ scale: 0.95, opacity: 0 }}
+                animate={{ scale: 1, opacity: 1 }}
+                exit={{ scale: 0.95, opacity: 0 }}
+                transition={{ duration: 0.05 }}
+                onClick={(e) => e.stopPropagation()}
+                className={`w-[min(92vw,440px)] achour-glass-modal border-red-500/40 rounded-2xl p-4 sm:p-5 flex flex-col gap-4 ${isRtl ? 'font-cairo text-right' : 'text-left'}`}
+              >
+                <div className={`flex items-center gap-3 ${isRtl ? 'flex-row-reverse' : ''}`}>
+                  <div className="p-2.5 rounded-xl bg-red-500/20 text-red-400 shrink-0">
+                    <Trash2 size={20} />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <h3 className="text-sm sm:text-base font-semibold text-white">
+                      {t('clear_history_confirm_title')}
+                    </h3>
+                    <p className="text-xs text-zinc-300 mt-1">
+                      {mediaType === 'series' ? t('clear_series_history_confirm') : t('clear_movie_history_confirm')}
+                    </p>
+                  </div>
+                </div>
+                <div className={`flex items-center justify-end gap-2.5 pt-2 border-t border-white/10 ${isRtl ? 'flex-row-reverse' : ''}`}>
+                  <button
+                    type="button"
+                    data-tv-focusable="true"
+                    data-tv-modal="clear-history"
+                    tabIndex={0}
+                    onClick={() => setConfirmClearHistoryModal(false)}
+                    className="px-4 py-2 rounded-xl bg-white/[0.08] hover:bg-white/15 border border-white/15 text-zinc-200 text-xs sm:text-sm font-medium transition-colors outline-none cursor-pointer"
+                  >
+                    {t('cancel')}
+                  </button>
+                  <button
+                    type="button"
+                    data-tv-focusable="true"
+                    data-tv-modal="clear-history"
+                    data-clear-confirm="true"
+                    tabIndex={0}
+                    onClick={() => {
+                      const histType = mediaType === 'series' ? 'series' : 'movie';
+                      clearWatchHistoryByType(histType, effectivePlaylistId);
+                      setChannels([]);
+                      setHistoryRevision(r => r + 1);
+                      setProgressRevision(r => r + 1);
+                      setConfirmClearHistoryModal(false);
+                    }}
+                    className="px-4 py-2 rounded-xl bg-red-600/85 hover:bg-red-600 text-white text-xs sm:text-sm font-medium flex items-center gap-1.5 transition-colors outline-none cursor-pointer"
+                  >
+                    <Trash2 size={14} />
+                    <span>{t('confirm_clear')}</span>
+                  </button>
+                </div>
+              </motion.div>
+            </motion.div>
+          )}
         </AnimatePresence>,
         document.body
       )}

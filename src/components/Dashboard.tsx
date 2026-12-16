@@ -17,13 +17,18 @@ import { collection, query, where, getDocs, doc, getDoc, addDoc, serverTimestamp
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { ICON_3D_STYLES } from '../utils/themeManager';
 import { syncFavoritesFromFirestore } from '../utils/favoritesService';
-import { ExtractionService, ExtractionProgress } from '../utils/extractionService';
+import {
+  ExtractionService,
+  ExtractionProgress,
+  ExtractionRunReport,
+  getExtractionReportHistory
+} from '../utils/extractionService';
 import { initDB, getPlaylistExtractionStatus } from '../lib/db';
 import { parseExpiryDate, fetchLiveSubscriptionExpiry } from '../utils/subscription';
 import { navigateSpatial, parseTVKeyEvent, ensureInitialFocus, pushBackHandler, BackPriority, getCurrentTVFocus, setTVFocus, markLongPressModalOpened, isLongPressModalGraceActive, isSafeBackdropClick } from '../utils/tvNavigation';
 import { getLastWatchedChannel } from '../utils/watchHistoryService';
 import ExitConfirmModal from './ExitConfirmModal';
-import ExtractionProgressModal from './ExtractionProgressModal';
+import ExtractionProgressModal, { formatClockDuration } from './ExtractionProgressModal';
 import DashboardLayouts, { IconKind } from './DashboardLayouts';
 import { isMobileDevice, isTVDevice } from '../utils/platform';
 import { isFireTVDevice } from '../utils/players';
@@ -129,10 +134,72 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
   const [extractionProgress, setExtractionProgress] = useState<ExtractionProgress | null>(null);
   const [pausedExtraction, setPausedExtraction] = useState<ExtractionProgress | null>(null);
   const [showExtractionModal, setShowExtractionModal] = useState(false);
-  const dismissedExtractionRef = useRef<Set<string>>(new Set());
+  const [finalReportToast, setFinalReportToast] = useState<{
+    report: ExtractionRunReport;
+    prevDurationMs: number | null;
+  } | null>(null);
+  const dismissedRunIdsRef = useRef<Set<string>>(new Set());
+  const dismissedPlaylistsUntilNewRunRef = useRef<Map<string, string | undefined>>(new Map());
+  const activeRunIdRef = useRef<string | undefined>(undefined);
   const completedCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const modalAutoHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reportToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastShownReportRunIdRef = useRef<string | null>(null);
   const activePlaylistRef = useRef<Playlist | null>(null);
   activePlaylistRef.current = activePlaylistData;
+
+  const EXTRACTION_MODAL_AUTO_HIDE_MS = 18_000;
+
+  const getSharedDismissedRuns = (): Set<string> | null => {
+    try {
+      const w = window as any;
+      if (!(w.__ACHOUR_DISMISSED_EXTRACTION_RUNS__ instanceof Set)) {
+        w.__ACHOUR_DISMISSED_EXTRACTION_RUNS__ = new Set<string>();
+      }
+      return w.__ACHOUR_DISMISSED_EXTRACTION_RUNS__;
+    } catch {
+      return null;
+    }
+  };
+
+  const markExtractionDismissed = (playlistId: string, runId?: string) => {
+    if (!playlistId) return;
+    const effectiveRunId = runId || activeRunIdRef.current;
+    dismissedPlaylistsUntilNewRunRef.current.set(playlistId, effectiveRunId);
+    if (effectiveRunId) {
+      const key = `${playlistId}:${effectiveRunId}`;
+      dismissedRunIdsRef.current.add(key);
+      getSharedDismissedRuns()?.add(key);
+    }
+  };
+
+  const clearExtractionDismissed = (playlistId: string, runId?: string) => {
+    if (!playlistId) return;
+    dismissedPlaylistsUntilNewRunRef.current.delete(playlistId);
+    if (runId) {
+      const key = `${playlistId}:${runId}`;
+      dismissedRunIdsRef.current.delete(key);
+      getSharedDismissedRuns()?.delete(key);
+    }
+  };
+
+  const isExtractionDismissed = (playlistId: string, runId?: string): boolean => {
+    if (!playlistId) return false;
+    const effectiveRunId = runId || activeRunIdRef.current;
+    if (effectiveRunId) {
+      const key = `${playlistId}:${effectiveRunId}`;
+      if (dismissedRunIdsRef.current.has(key) || getSharedDismissedRuns()?.has(key)) {
+        return true;
+      }
+    }
+    if (dismissedPlaylistsUntilNewRunRef.current.has(playlistId)) {
+      const prevRunId = dismissedPlaylistsUntilNewRunRef.current.get(playlistId);
+      if (!effectiveRunId || !prevRunId || effectiveRunId === prevRunId) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   const clearCompletedCloseTimer = () => {
     if (completedCloseTimerRef.current) {
@@ -141,15 +208,43 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
     }
   };
 
+  const clearModalAutoHideTimer = () => {
+    if (modalAutoHideTimerRef.current) {
+      clearTimeout(modalAutoHideTimerRef.current);
+      modalAutoHideTimerRef.current = null;
+    }
+  };
+
+  const showFinalExtractionReportToast = (report: ExtractionRunReport | undefined | null) => {
+    if (!report || !report.runId) return;
+    if (lastShownReportRunIdRef.current === report.runId) return;
+    lastShownReportRunIdRef.current = report.runId;
+    const history = getExtractionReportHistory();
+    const prevRun = history.find((r) => r.runId !== report.runId && r.playlistId === report.playlistId);
+    setFinalReportToast({
+      report,
+      prevDurationMs: prevRun ? prevRun.totalDurationMs : null
+    });
+    if (reportToastTimerRef.current) clearTimeout(reportToastTimerRef.current);
+    reportToastTimerRef.current = setTimeout(() => {
+      setFinalReportToast(null);
+      reportToastTimerRef.current = null;
+    }, 16_000);
+  };
+
   const handleExtractionCompleted = (progress: ExtractionProgress) => {
     clearCompletedCloseTimer();
+    clearModalAutoHideTimer();
     setPausedExtraction(null);
     (window as any).__ACHOUR_EXTRACTION_PROGRESS__ = null;
+    if (progress.finalReport) {
+      showFinalExtractionReportToast(progress.finalReport);
+    }
 
     const currentPl = activePlaylistRef.current;
     const pid = progress.playlistId || currentPl?.id || '';
     const isStalker = currentPl?.type === 'stalker';
-    const wasDismissed = pid ? dismissedExtractionRef.current.has(pid) : false;
+    const wasDismissed = pid ? isExtractionDismissed(pid, progress.runId) : false;
 
     if (isStalker && !wasDismissed) {
       setExtractionProgress({
@@ -172,8 +267,37 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
   };
 
   useEffect(() => {
-    return () => clearCompletedCloseTimer();
+    return () => {
+      clearCompletedCloseTimer();
+      clearModalAutoHideTimer();
+      if (reportToastTimerRef.current) clearTimeout(reportToastTimerRef.current);
+    };
   }, []);
+
+  // Auto-hide the existing ExtractionProgressModal after 18s while background extraction keeps running uninterrupted
+  useEffect(() => {
+    const stage = extractionProgress?.stage;
+    const isRunningStage =
+      stage === 'downloading' ||
+      stage === 'parsing' ||
+      stage === 'categorizing' ||
+      stage === 'saving' ||
+      stage === 'verifying';
+    if (!showExtractionModal || !isRunningStage) {
+      if (!showExtractionModal) clearModalAutoHideTimer();
+      return;
+    }
+    if (modalAutoHideTimerRef.current) return;
+    const currentPid = extractionProgress?.playlistId || activePlaylistRef.current?.id || '';
+    modalAutoHideTimerRef.current = setTimeout(() => {
+      modalAutoHideTimerRef.current = null;
+      const pid = currentPid || activePlaylistRef.current?.id || '';
+      if (pid) {
+        markExtractionDismissed(pid, activeRunIdRef.current);
+      }
+      setShowExtractionModal(false);
+    }, EXTRACTION_MODAL_AUTO_HIDE_MS);
+  }, [showExtractionModal, extractionProgress?.stage, extractionProgress?.playlistId]);
 
   const active3DStyle = React.useMemo(() => {
     return ICON_3D_STYLES.find(s => s.id === (settings.icon3DStyle || 'style-gold-3d')) || ICON_3D_STYLES[0];
@@ -193,15 +317,17 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
     }
   }, [startupSplashComplete, settings.autoPlayLastChannel, settings.activePlaylistId, activePlaylistData?.id, currentView]);
 
-  // Check if extraction was already started by SplashScreen preload
+  // Check if extraction was already started by SplashScreen preload & subscribe to final extraction reports
   useEffect(() => {
-    const existingProgress = (window as any).__ACHOUR_EXTRACTION_PROGRESS__;
+    const existingProgress = (window as any).__ACHOUR_EXTRACTION_PROGRESS__ as ExtractionProgress | null;
+    if (existingProgress?.runId) activeRunIdRef.current = existingProgress.runId;
     if (
       existingProgress &&
       existingProgress.stage !== 'completed' &&
       existingProgress.stage !== 'idle' &&
       existingProgress.stage !== 'paused' &&
-      (!activePlaylistData || !dismissedExtractionRef.current.has(activePlaylistData.id))
+      !existingProgress.silent &&
+      (!activePlaylistData || !isExtractionDismissed(activePlaylistData.id, existingProgress.runId))
     ) {
       setExtractionProgress(existingProgress);
       setShowExtractionModal(true);
@@ -209,23 +335,33 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
 
     const handleProgressEvent = (e: any) => {
       if (e.detail) {
-        if (e.detail.stage === 'completed') {
-          handleExtractionCompleted(e.detail);
+        const detail: ExtractionProgress = e.detail;
+        if (detail.runId) activeRunIdRef.current = detail.runId;
+        if (detail.stage === 'completed') {
+          handleExtractionCompleted(detail);
           return;
         }
         clearCompletedCloseTimer();
-        if (e.detail.stage === 'paused') {
-          setPausedExtraction(e.detail);
-        } else {
+        if (detail.stage === 'paused') {
+          if (detail.finalReport) showFinalExtractionReportToast(detail.finalReport);
+          setPausedExtraction(detail);
+        } else if (!detail.silent) {
           setPausedExtraction(null);
         }
-        setExtractionProgress(e.detail);
-        if (activePlaylistData && dismissedExtractionRef.current.has(activePlaylistData.id)) {
+        setExtractionProgress(detail);
+        const pid = detail.playlistId || activePlaylistRef.current?.id || '';
+        if (pid && isExtractionDismissed(pid, detail.runId)) {
           return;
         }
-        if (e.detail.stage !== 'paused') {
+        if (detail.stage !== 'paused' && !detail.silent) {
           setShowExtractionModal(true);
         }
+      }
+    };
+
+    const handleReportEvent = (e: any) => {
+      if (e?.detail) {
+        showFinalExtractionReportToast(e.detail as ExtractionRunReport);
       }
     };
 
@@ -235,35 +371,69 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
     };
 
     window.addEventListener('achour_extraction_progress', handleProgressEvent);
+    window.addEventListener('achour_extraction_report', handleReportEvent);
     window.addEventListener('achour_navigate_view', handleNavigateView);
     return () => {
       window.removeEventListener('achour_extraction_progress', handleProgressEvent);
+      window.removeEventListener('achour_extraction_report', handleReportEvent);
       window.removeEventListener('achour_navigate_view', handleNavigateView);
     };
   }, [activePlaylistData?.id]);
 
-  // Check if extraction is needed (or paused & awaiting user resume) once splash completes and active playlist is determined
+  // Check if extraction is needed (or paused & awaiting background/user resume) once splash completes and active playlist is determined
   useEffect(() => {
     if (!startupSplashComplete) return;
     if (activePlaylistData) {
-      dismissedExtractionRef.current.delete(activePlaylistData.id);
+      clearExtractionDismissed(activePlaylistData.id);
       const checkAndExtract = async () => {
         const status = await getPlaylistExtractionStatus(activePlaylistData.id);
-        if (status?.stage === 'paused') {
-          setPausedExtraction(status);
-          return;
-        }
         if (status?.stage === 'completed') {
           setPausedExtraction(null);
           setShowExtractionModal(false);
           setExtractionProgress(null);
           return;
         }
-        if (dismissedExtractionRef.current.has(activePlaylistData.id)) return;
+        const savedCount = status?.counts
+          ? (status.counts.live || 0) + (status.counts.movie || 0) + (status.counts.series || 0)
+          : 0;
+        const hasSavedStalkerData =
+          activePlaylistData.type === 'stalker' &&
+          Boolean(status) &&
+          (Boolean(status?.liveReady) ||
+            Boolean(status?.movieReady) ||
+            Boolean(status?.seriesReady) ||
+            savedCount > 0 ||
+            Boolean((status as any)?.stalkerResume));
+
+        if (hasSavedStalkerData && status) {
+          // Make saved data immediately usable without restarting a full extraction or blocking UI;
+          // silently retry only failed/pending pages in the background.
+          setPausedExtraction(status);
+          setShowExtractionModal(false);
+          void ExtractionService.resumeFailedInBackground(activePlaylistData, (progress) => {
+            if (progress.runId) activeRunIdRef.current = progress.runId;
+            if (progress.stage === 'completed') {
+              handleExtractionCompleted(progress);
+              return;
+            }
+            if (progress.stage === 'paused') {
+              if (progress.finalReport) showFinalExtractionReportToast(progress.finalReport);
+              setPausedExtraction(progress);
+            }
+            setExtractionProgress(progress);
+          });
+          return;
+        }
+        if (status?.stage === 'paused') {
+          setPausedExtraction(status);
+          return;
+        }
         const existing =
           ExtractionService.getLatestProgress(activePlaylistData.id) ||
           (window as any).__ACHOUR_EXTRACTION_PROGRESS__;
-        if (existing && existing.stage !== 'completed' && existing.stage !== 'error' && existing.stage !== 'paused') {
+        if (isExtractionDismissed(activePlaylistData.id, existing?.runId)) return;
+        if (existing && existing.stage !== 'completed' && existing.stage !== 'error' && existing.stage !== 'paused' && !existing.silent) {
+          if (existing.runId) activeRunIdRef.current = existing.runId;
           setExtractionProgress(existing);
           setShowExtractionModal(true);
         }
@@ -272,12 +442,14 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
           setShowExtractionModal(true);
         }
         await ExtractionService.extract(activePlaylistData, (progress) => {
+          if (progress.runId) activeRunIdRef.current = progress.runId;
           if (progress.stage === 'completed') {
             handleExtractionCompleted(progress);
             return;
           }
           clearCompletedCloseTimer();
           if (progress.stage === 'paused') {
+            if (progress.finalReport) showFinalExtractionReportToast(progress.finalReport);
             setPausedExtraction(progress);
           }
           setExtractionProgress(progress);
@@ -392,7 +564,7 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
     setPausedExtraction(null);
     setExtractionProgress(null);
     if (settings.activePlaylistId) {
-      dismissedExtractionRef.current.delete(settings.activePlaylistId);
+      clearExtractionDismissed(settings.activePlaylistId);
     }
     fetchActivePlaylist();
   }, [userId, settings.activePlaylistId]);
@@ -579,7 +751,7 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
     const unregister = pushBackHandler(() => {
       if (showExtractionModal) {
         if (activePlaylistData) {
-          dismissedExtractionRef.current.add(activePlaylistData.id);
+          markExtractionDismissed(activePlaylistData.id);
         }
         setShowExtractionModal(false);
         return true;
@@ -1167,57 +1339,12 @@ if (currentView === 'settings') return (
         </div>
       </div>
 
-      {/* Active Background Extraction Banner (visible when minimized to background) */}
-      {extractionProgress &&
-        extractionProgress.stage !== 'completed' &&
-        extractionProgress.stage !== 'paused' &&
-        extractionProgress.stage !== 'error' &&
+      {/* Resumable Paused Extraction Bar (kept only for non-Stalker playlists; Stalker stays completely clean on Home) */}
+      {pausedExtraction &&
+        pausedExtraction.stage === 'paused' &&
         activePlaylistData &&
+        activePlaylistData.type !== 'stalker' &&
         !showExtractionModal && (
-        <div className="relative z-20 w-full max-w-3xl mx-auto px-4 mb-2 shrink-0">
-          <div className="flex items-center justify-between gap-3 px-4 py-2 rounded-2xl bg-transparent">
-            <div className="flex items-center gap-3 min-w-0">
-              <RefreshCcw className="w-4 h-4 text-gold animate-spin shrink-0" />
-              <div className="min-w-0">
-                <p className="text-xs sm:text-sm font-semibold achour-glossy-text truncate">
-                  {formatExtractionProgressMessage(extractionProgress.message, settings.language, extractionProgress.stage)} ({Math.round(extractionProgress.percent)}%)
-                </p>
-                {extractionProgress.counts && (
-                  <p className="text-[11px] font-normal font-sans tabular-nums achour-glossy-info truncate">
-                    {t('live')}: {extractionProgress.counts.live.toLocaleString()} · {t('movies')}: {extractionProgress.counts.movie.toLocaleString()} · {t('series')}: {extractionProgress.counts.series.toLocaleString()}
-                  </p>
-                )}
-              </div>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              {extractionProgress.liveReady && (
-                <button
-                  data-tv-focusable="true"
-                  tabIndex={0}
-                  onClick={() => setCurrentView('live')}
-                  className="px-3 py-1.5 rounded-xl bg-emerald-500 text-black font-medium text-xs hover:bg-emerald-400 transition-colors cursor-pointer"
-                >
-                  {t('watch_live')}
-                </button>
-              )}
-              <button
-                data-tv-focusable="true"
-                tabIndex={0}
-                onClick={() => {
-                  dismissedExtractionRef.current.delete(activePlaylistData.id);
-                  setShowExtractionModal(true);
-                }}
-                className="px-3 py-1.5 rounded-xl bg-transparent achour-glossy-text font-medium text-xs hover:brightness-125 transition-all cursor-pointer"
-              >
-                {t('details')}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Resumable Paused Extraction Bar (visible on Home when user paused extraction or reopened app) */}
-      {pausedExtraction && pausedExtraction.stage === 'paused' && activePlaylistData && !showExtractionModal && (
         <div className="relative z-20 w-full max-w-3xl mx-auto px-4 mb-2 shrink-0">
           <div className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-2xl bg-transparent">
             <div className="flex items-center gap-3 min-w-0">
@@ -1236,9 +1363,10 @@ if (currentView === 'settings') return (
                 data-tv-focusable="true"
                 tabIndex={0}
                 onClick={async () => {
-                  dismissedExtractionRef.current.delete(activePlaylistData.id);
+                  clearExtractionDismissed(activePlaylistData.id);
                   setShowExtractionModal(true);
                   await ExtractionService.extract(activePlaylistData, (p) => {
+                    if (p.runId) activeRunIdRef.current = p.runId;
                     if (p.stage === 'completed') {
                       handleExtractionCompleted(p);
                       return;
@@ -1384,26 +1512,30 @@ if (currentView === 'settings') return (
               playlistType={activePlaylistData?.type}
               language={settings.language}
               onMinimize={() => {
+                clearModalAutoHideTimer();
                 if (activePlaylistData) {
-                  dismissedExtractionRef.current.add(activePlaylistData.id);
+                  markExtractionDismissed(activePlaylistData.id, extractionProgress.runId);
                 }
                 setShowExtractionModal(false);
               }}
               onWatchLive={() => {
+                clearModalAutoHideTimer();
                 if (activePlaylistData) {
-                  dismissedExtractionRef.current.add(activePlaylistData.id);
+                  markExtractionDismissed(activePlaylistData.id, extractionProgress.runId);
                 }
                 setShowExtractionModal(false);
                 setCurrentView('live');
               }}
               onPause={() => {
+                clearModalAutoHideTimer();
                 if (activePlaylistData && ExtractionService.isExtracting(activePlaylistData.id)) {
                   ExtractionService.cancel(activePlaylistData.id);
                 }
               }}
               onClose={() => {
+                clearModalAutoHideTimer();
                 if (activePlaylistData && ExtractionService.isExtracting(activePlaylistData.id)) {
-                  dismissedExtractionRef.current.add(activePlaylistData.id);
+                  markExtractionDismissed(activePlaylistData.id, extractionProgress.runId);
                 } else {
                   (window as any).__ACHOUR_EXTRACTION_PROGRESS__ = null;
                   setExtractionProgress(null);
@@ -1412,9 +1544,11 @@ if (currentView === 'settings') return (
               }}
               onResume={async () => {
                 if (activePlaylistData) {
-                  dismissedExtractionRef.current.delete(activePlaylistData.id);
+                  clearModalAutoHideTimer();
+                  clearExtractionDismissed(activePlaylistData.id);
                   setShowExtractionModal(true);
                   await ExtractionService.extract(activePlaylistData, (progress) => {
+                    if (progress.runId) activeRunIdRef.current = progress.runId;
                     if (progress.stage === 'completed') {
                       handleExtractionCompleted(progress);
                       return;
@@ -1426,9 +1560,11 @@ if (currentView === 'settings') return (
               }}
               onRetry={async () => {
                 if (activePlaylistData) {
-                  dismissedExtractionRef.current.delete(activePlaylistData.id);
+                  clearModalAutoHideTimer();
+                  clearExtractionDismissed(activePlaylistData.id);
                   setShowExtractionModal(true);
                   await ExtractionService.extract(activePlaylistData, (progress) => {
+                    if (progress.runId) activeRunIdRef.current = progress.runId;
                     if (progress.stage === 'completed') {
                       handleExtractionCompleted(progress);
                       return;
@@ -1651,6 +1787,102 @@ if (currentView === 'settings') return (
                 </div>
               </motion.div>
             </div>
+          )}
+        </AnimatePresence>
+
+        {/* Final Extraction Run Report Toast Notification */}
+        <AnimatePresence>
+          {finalReportToast && (
+            <motion.div
+              initial={{ opacity: 0, y: 20 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 20 }}
+              className={`fixed bottom-5 ${isRtl ? 'left-5' : 'right-5'} z-[90] w-[min(92vw,420px)] achour-glass-modal ${
+                finalReportToast.report.status === 'completed'
+                  ? 'border-emerald-400/50'
+                  : finalReportToast.report.status === 'incomplete'
+                    ? 'border-amber-400/60'
+                    : 'border-red-400/60'
+              } rounded-2xl p-3.5 shadow-2xl ${isRtl ? 'font-cairo' : 'font-sans'}`}
+            >
+              <div className="flex items-start justify-between gap-2 mb-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  {finalReportToast.report.status === 'completed' ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                  ) : (
+                    <AlertTriangle className={`w-4 h-4 shrink-0 ${finalReportToast.report.status === 'incomplete' ? 'text-amber-300' : 'text-red-400'}`} />
+                  )}
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-white truncate">
+                      {finalReportToast.report.status === 'completed'
+                        ? t('extraction_report_success')
+                        : finalReportToast.report.status === 'incomplete'
+                          ? t('extraction_report_incomplete')
+                          : t('extraction_report_error')}
+                    </p>
+                    <p className="text-[10.5px] text-zinc-300 font-sans tabular-nums">
+                      {t('total_time')}: {formatClockDuration(finalReportToast.report.totalDurationMs)}
+                      {finalReportToast.prevDurationMs !== null && (() => {
+                        const deltaSec = Math.round((finalReportToast.report.totalDurationMs - finalReportToast.prevDurationMs) / 1000);
+                        const sign = deltaSec > 0 ? '+' : '';
+                        return ` (${t('prev_run_delta')}: ${sign}${deltaSec}s)`;
+                      })()}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  onClick={() => {
+                    if (reportToastTimerRef.current) clearTimeout(reportToastTimerRef.current);
+                    setFinalReportToast(null);
+                  }}
+                  className="w-6 h-6 rounded-full bg-white/10 hover:bg-white/20 text-zinc-200 flex items-center justify-center shrink-0 cursor-pointer"
+                  aria-label={t('close')}
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5 text-center bg-white/5 rounded-xl border border-white/10 p-2">
+                {(['live', 'movie', 'series'] as const).map((secKey) => {
+                  const sec = finalReportToast.report.sections[secKey];
+                  const secLabel = secKey === 'live' ? t('live') : secKey === 'movie' ? t('movies') : t('series');
+                  const failedPages = sec.failedPages || 0;
+                  const remainingPages = sec.remainingPages || 0;
+                  const hasMissing = failedPages > 0 || remainingPages > 0 || !sec.completed;
+                  return (
+                    <div key={secKey} className="flex flex-col items-center gap-0.5 px-1">
+                      <span className="text-[10px] font-medium text-zinc-300">
+                        {secLabel} {hasMissing ? '⚠' : '✓'}
+                      </span>
+                      <span className="text-xs font-semibold text-white font-sans tabular-nums">
+                        {sec.count.toLocaleString()}
+                      </span>
+                      <span className="text-[10px] text-gold/90 font-sans tabular-nums">
+                        {formatClockDuration(sec.durationMs)}
+                      </span>
+                      {sec.ratePerMin > 0 && (
+                        <span className="text-[9.5px] text-zinc-400 font-sans tabular-nums">
+                          {sec.ratePerMin.toLocaleString()} {t('items_per_min')}
+                        </span>
+                      )}
+                      {(failedPages > 0 || remainingPages > 0) && (
+                        <span className="text-[9px] text-amber-300 font-sans tabular-nums leading-tight">
+                          {failedPages > 0 ? `${t('pages_failed')}: ${failedPages}` : ''}
+                          {failedPages > 0 && remainingPages > 0 ? ' · ' : ''}
+                          {remainingPages > 0 ? `${t('pages_remaining')}: ${remainingPages}` : ''}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {finalReportToast.report.status !== 'completed' && finalReportToast.report.incompleteReason && (
+                <p className="mt-1.5 text-[10px] text-amber-200/90 leading-snug">
+                  {finalReportToast.report.incompleteReason}
+                </p>
+              )}
+            </motion.div>
           )}
         </AnimatePresence>
 

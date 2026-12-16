@@ -1,9 +1,19 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
 import { RefreshCcw, CheckCircle2, Clock, AlertTriangle, X, Tv, Pause, Minimize2 } from 'lucide-react';
 import { useI18n, formatExtractionProgressMessage } from '../utils/i18n';
-import { ExtractionProgress } from '../utils/extractionService';
+import { ExtractionProgress, ExtractionSectionMetrics } from '../utils/extractionService';
 import { Language } from '../types';
+
+export function formatClockDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '00:00';
+  const totalSec = Math.floor(ms / 1000);
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return hours > 0 ? `${hours}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
 
 interface ExtractionProgressModalProps {
   progress: ExtractionProgress;
@@ -30,9 +40,10 @@ export default function ExtractionProgressModal({
   onRetry,
   onResume
 }: ExtractionProgressModalProps) {
-  const { stage, percent, message, counts, liveReady, movieReady, seriesReady } = progress;
+  const { stage, percent, message, counts, liveReady, movieReady, seriesReady, telemetry } = progress;
   const { t, isRtl } = useI18n(language);
   const localizedMessage = formatExtractionProgressMessage(message, language, stage);
+  const [nowTick, setNowTick] = useState(() => Date.now());
 
   const isRunning =
     stage === 'downloading' ||
@@ -40,6 +51,28 @@ export default function ExtractionProgressModal({
     stage === 'categorizing' ||
     stage === 'saving' ||
     stage === 'verifying';
+
+  useEffect(() => {
+    if (!isRunning) return;
+    setNowTick(Date.now());
+    const id = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [isRunning]);
+
+  const getSectionDurationMs = (sec?: ExtractionSectionMetrics): number => {
+    if (!sec || sec.startedAt === null) return 0;
+    if (sec.endedAt !== null) return Math.max(1, sec.endedAt - sec.startedAt);
+    if (!isRunning) return sec.durationMs || 0;
+    return Math.max(1, nowTick - sec.startedAt);
+  };
+
+  const getSectionRate = (sec?: ExtractionSectionMetrics, count = 0): number => {
+    if (!sec) return 0;
+    const dur = getSectionDurationMs(sec);
+    if (sec.endedAt !== null || !isRunning) return sec.ratePerMin || 0;
+    if (count <= 0 || dur <= 0) return sec.ratePerMin || 0;
+    return sec.ratePerMin > 0 ? sec.ratePerMin : Math.round((count * 60000) / Math.max(dur, 1000));
+  };
 
   const getStageLabel = () => {
     switch (stage) {
@@ -54,6 +87,48 @@ export default function ExtractionProgressModal({
       default: return t('loading');
     }
   };
+
+  const totalElapsedMs = telemetry
+    ? telemetry.totalEndedAt !== null
+      ? telemetry.totalDurationMs
+      : isRunning
+        ? Math.max(1, nowTick - telemetry.totalStartedAt)
+        : telemetry.totalDurationMs
+    : 0;
+
+  const sectionsMeta: Array<{
+    key: 'live' | 'movie' | 'series';
+    label: string;
+    ready: boolean;
+    count: number;
+    metrics?: ExtractionSectionMetrics;
+    showPages: boolean;
+  }> = [
+    {
+      key: 'live',
+      label: t('live'),
+      ready: Boolean(liveReady || telemetry?.sections.live.completed),
+      count: counts?.live || 0,
+      metrics: telemetry?.sections.live,
+      showPages: false
+    },
+    {
+      key: 'movie',
+      label: t('movies'),
+      ready: Boolean(movieReady || telemetry?.sections.movie.completed),
+      count: counts?.movie || 0,
+      metrics: telemetry?.sections.movie,
+      showPages: true
+    },
+    {
+      key: 'series',
+      label: t('series'),
+      ready: Boolean(seriesReady || telemetry?.sections.series.completed),
+      count: counts?.series || 0,
+      metrics: telemetry?.sections.series,
+      showPages: true
+    }
+  ];
 
   return (
     <motion.div
@@ -99,15 +174,22 @@ export default function ExtractionProgressModal({
             </div>
           </div>
 
-          <button
-            onClick={isRunning && onMinimize ? onMinimize : onClose}
-            data-tv-focusable="true"
-            tabIndex={0}
-            className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 border border-white/15 text-white flex items-center justify-center transition-colors focus:outline-none shrink-0 cursor-pointer"
-            title={isRunning && onMinimize ? t('minimize_background') : t('close')}
-          >
-            {isRunning && onMinimize ? <Minimize2 className="w-4 h-4" /> : <X className="w-4 h-4" />}
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {totalElapsedMs > 0 && (
+              <span className="text-[11px] font-sans tabular-nums text-zinc-300">
+                {formatClockDuration(totalElapsedMs)}
+              </span>
+            )}
+            <button
+              onClick={isRunning && onMinimize ? onMinimize : onClose}
+              data-tv-focusable="true"
+              tabIndex={0}
+              className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 border border-white/15 text-white flex items-center justify-center transition-colors focus:outline-none shrink-0 cursor-pointer"
+              title={isRunning && onMinimize ? t('minimize_background') : t('close')}
+            >
+              {isRunning && onMinimize ? <Minimize2 className="w-4 h-4" /> : <X className="w-4 h-4" />}
+            </button>
+          </div>
         </div>
 
         {/* Progress Bar */}
@@ -132,32 +214,60 @@ export default function ExtractionProgressModal({
           </span>
         </div>
 
-        {/* Stage Counts (Live, Movie, Series) with Readiness Indicator */}
+        {/* Watchdog Diagnostic Notice (only shown when stall watchdog detects an issue) */}
+        {telemetry?.watchdog && telemetry.watchdog.reasonCode !== 'healthy' && (
+          <div className="mb-2.5 px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-400/25 text-[10px] text-amber-200 leading-snug">
+            <span className="font-semibold">{t('watchdog_notice')}:</span> {telemetry.watchdog.message}
+          </div>
+        )}
+
+        {/* Independent Section Metrics (Live, Movie, Series) */}
         <div className="grid grid-cols-3 gap-1.5 p-2.5 bg-white/5 rounded-xl border border-white/10 mb-3 text-center">
-          <div className={`rounded-lg py-1 px-1 ${liveReady ? 'bg-emerald-500/15 border border-emerald-500/30' : ''}`}>
-            <span className="block text-[10px] text-zinc-400 font-medium">
-              {t('live')} {liveReady ? '✓' : ''}
-            </span>
-            <span className="text-xs font-semibold text-white font-sans tabular-nums">
-              {(counts?.live || 0).toLocaleString()}
-            </span>
-          </div>
-          <div className={`rounded-lg py-1 px-1 ${movieReady ? 'bg-emerald-500/15 border border-emerald-500/30' : ''}`}>
-            <span className="block text-[10px] text-zinc-400 font-medium">
-              {t('movies')} {movieReady ? '✓' : ''}
-            </span>
-            <span className="text-xs font-semibold text-white font-sans tabular-nums">
-              {(counts?.movie || 0).toLocaleString()}
-            </span>
-          </div>
-          <div className={`rounded-lg py-1 px-1 ${seriesReady ? 'bg-emerald-500/15 border border-emerald-500/30' : ''}`}>
-            <span className="block text-[10px] text-zinc-400 font-medium">
-              {t('series')} {seriesReady ? '✓' : ''}
-            </span>
-            <span className="text-xs font-semibold text-white font-sans tabular-nums">
-              {(counts?.series || 0).toLocaleString()}
-            </span>
-          </div>
+          {sectionsMeta.map((sec) => {
+            const durMs = getSectionDurationMs(sec.metrics);
+            const rate = getSectionRate(sec.metrics, sec.count);
+            const hasPages =
+              sec.showPages &&
+              sec.metrics &&
+              ((sec.metrics.totalKnownPages || 0) > 0 ||
+                (sec.metrics.completedPages || 0) > 0 ||
+                (sec.metrics.remainingPages || 0) > 0 ||
+                (sec.metrics.failedPages || 0) > 0 ||
+                (sec.metrics.retryingPages || 0) > 0);
+            return (
+              <div
+                key={sec.key}
+                className={`rounded-lg py-1.5 px-1.5 flex flex-col items-center justify-start gap-0.5 ${
+                  sec.ready ? 'bg-emerald-500/15 border border-emerald-500/30' : ''
+                }`}
+              >
+                <div className="flex items-center justify-center gap-1 text-[10px] text-zinc-300 font-medium">
+                  <span>{sec.label}</span>
+                  {sec.ready && <span className="text-emerald-400 font-bold">✓</span>}
+                </div>
+                <span className="text-xs font-semibold text-white font-sans tabular-nums">
+                  {sec.count.toLocaleString()}
+                </span>
+                {sec.metrics && sec.metrics.startedAt !== null && (
+                  <span className="text-[10px] font-sans tabular-nums text-gold/90">
+                    {formatClockDuration(durMs)}
+                  </span>
+                )}
+                {rate > 0 && (
+                  <span className="text-[9.5px] font-sans tabular-nums text-zinc-400">
+                    {rate.toLocaleString()} {t('items_per_min')}
+                  </span>
+                )}
+                {hasPages && sec.metrics && (
+                  <span className="text-[9px] font-sans tabular-nums text-zinc-400 leading-tight mt-0.5">
+                    {t('pages_done')}: {(sec.metrics.completedPages || 0).toLocaleString()} · {t('pages_remaining')}: {(sec.metrics.remainingPages || 0).toLocaleString()}
+                    {(sec.metrics.failedPages || 0) > 0 ? ` · ${t('pages_failed')}: ${sec.metrics.failedPages}` : ''}
+                    {(sec.metrics.retryingPages || 0) > 0 ? ` · ${t('pages_retrying')}: ${sec.metrics.retryingPages}` : ''}
+                  </span>
+                )}
+              </div>
+            );
+          })}
         </div>
 
         {/* Action Buttons */}

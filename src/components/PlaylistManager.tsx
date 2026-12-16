@@ -74,6 +74,9 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const minimizedModalRef = useRef(false);
+  const dismissedRunIdsRef = useRef<Set<string>>(new Set());
+  const activeRunIdRef = useRef<string | undefined>(undefined);
+  const modalAutoHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fetchSeqRef = useRef(0);
   const inspectOpenedAtRef = useRef<number>(0);
   const inspectBackdropDownRef = useRef<boolean>(false);
@@ -95,30 +98,95 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
     } catch {}
   };
 
+  const clearModalAutoHideTimer = () => {
+    if (modalAutoHideTimerRef.current) {
+      clearTimeout(modalAutoHideTimerRef.current);
+      modalAutoHideTimerRef.current = null;
+    }
+  };
+
+  const markRunDismissed = (playlistId?: string, runId?: string) => {
+    const pid = playlistId || extractionPlaylist?.id;
+    const rid = runId || activeRunIdRef.current;
+    if (!rid) return;
+    dismissedRunIdsRef.current.add(rid);
+    try {
+      const w = window as any;
+      if (!(w.__ACHOUR_DISMISSED_EXTRACTION_RUNS__ instanceof Set)) {
+        w.__ACHOUR_DISMISSED_EXTRACTION_RUNS__ = new Set<string>();
+      }
+      if (pid) w.__ACHOUR_DISMISSED_EXTRACTION_RUNS__.add(`${pid}:${rid}`);
+    } catch {}
+  };
+
+  useEffect(() => {
+    const stage = extractionProgress?.stage;
+    const isRunningStage =
+      stage === 'downloading' ||
+      stage === 'parsing' ||
+      stage === 'categorizing' ||
+      stage === 'saving' ||
+      stage === 'verifying';
+    if (!showExtractionModal || !isRunningStage) {
+      if (!showExtractionModal) clearModalAutoHideTimer();
+      return;
+    }
+    if (modalAutoHideTimerRef.current) return;
+    const currentPid = extractionProgress?.playlistId || extractionPlaylist?.id;
+    modalAutoHideTimerRef.current = setTimeout(() => {
+      modalAutoHideTimerRef.current = null;
+      minimizedModalRef.current = true;
+      markRunDismissed(currentPid, activeRunIdRef.current);
+      setShowExtractionModal(false);
+    }, 18_000);
+  }, [showExtractionModal, extractionProgress?.stage, extractionProgress?.playlistId]);
+
   // Listen to background extraction progress events
   useEffect(() => {
     const existing = (window as any).__ACHOUR_EXTRACTION_PROGRESS__ as ExtractionProgress | null;
-    if (existing && existing.stage !== 'completed' && existing.stage !== 'idle' && existing.stage !== 'paused' && !minimizedModalRef.current) {
+    if (existing?.runId) activeRunIdRef.current = existing.runId;
+    if (
+      existing &&
+      existing.stage !== 'completed' &&
+      existing.stage !== 'idle' &&
+      existing.stage !== 'paused' &&
+      !existing.silent &&
+      !minimizedModalRef.current &&
+      (!existing.runId || !dismissedRunIdsRef.current.has(existing.runId))
+    ) {
       setExtractionProgress(existing);
       setShowExtractionModal(true);
     }
 
     const handleProgress = (e: any) => {
       if (e.detail) {
-        setExtractionProgress(e.detail);
-        if (e.detail.stage === 'completed') {
-          minimizedModalRef.current = false;
+        const detail = e.detail as ExtractionProgress;
+        if (detail.runId) activeRunIdRef.current = detail.runId;
+        setExtractionProgress(detail);
+        const isDismissed =
+          minimizedModalRef.current ||
+          Boolean(detail.runId && dismissedRunIdsRef.current.has(detail.runId));
+        if (detail.stage === 'completed') {
+          clearModalAutoHideTimer();
+          if (isDismissed) {
+            setShowExtractionModal(false);
+            setExtractionProgress(null);
+            return;
+          }
           setTimeout(() => {
             setShowExtractionModal(false);
             setExtractionProgress(null);
           }, 800);
-        } else if (e.detail.stage !== 'idle' && e.detail.stage !== 'paused' && !minimizedModalRef.current) {
+        } else if (detail.stage !== 'idle' && detail.stage !== 'paused' && !detail.silent && !isDismissed) {
           setShowExtractionModal(true);
         }
       }
     };
     window.addEventListener('achour_extraction_progress', handleProgress);
-    return () => window.removeEventListener('achour_extraction_progress', handleProgress);
+    return () => {
+      clearModalAutoHideTimer();
+      window.removeEventListener('achour_extraction_progress', handleProgress);
+    };
   }, []);
 
   // Register pushBackHandler & D-Pad spatial navigation for PlaylistManager
@@ -542,9 +610,15 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
 
       // 5. Launch fast Web Worker extraction immediately
       void ExtractionService.extract(localItem, (progress) => {
+        if (progress.runId) activeRunIdRef.current = progress.runId;
         setExtractionProgress(progress);
         if (progress.stage === 'completed') {
-          minimizedModalRef.current = false;
+          clearModalAutoHideTimer();
+          if (minimizedModalRef.current || (progress.runId && dismissedRunIdsRef.current.has(progress.runId))) {
+            setShowExtractionModal(false);
+            setExtractionProgress(null);
+            return;
+          }
           setTimeout(() => {
             setShowExtractionModal(false);
             setExtractionProgress(null);
@@ -667,9 +741,13 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
     try {
       const rawLocal = localStorage.getItem('achour_local_playlists');
       const list: Playlist[] = rawLocal ? JSON.parse(rawLocal) : [];
-      if (!list.some(item => item.id === p.id)) {
-        localStorage.setItem('achour_local_playlists', JSON.stringify([p, ...list]));
-      }
+      const updated = [p, ...list.filter(item => item.id !== p.id)];
+      localStorage.setItem('achour_local_playlists', JSON.stringify(updated));
+      window.dispatchEvent(
+        new CustomEvent('achour_playlists_updated', {
+          detail: { playlistId: p.id, expDate: p.expDate }
+        })
+      );
     } catch {}
 
     onUpdateSettings(prev => ({ ...prev, activePlaylistId: p.id }));
@@ -697,9 +775,15 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
       });
       setShowExtractionModal(true);
       void ExtractionService.extract(p, (progress) => {
+        if (progress.runId) activeRunIdRef.current = progress.runId;
         setExtractionProgress(progress);
         if (progress.stage === 'completed') {
-          minimizedModalRef.current = false;
+          clearModalAutoHideTimer();
+          if (minimizedModalRef.current || (progress.runId && dismissedRunIdsRef.current.has(progress.runId))) {
+            setShowExtractionModal(false);
+            setExtractionProgress(null);
+            return;
+          }
           setTimeout(() => {
             setShowExtractionModal(false);
             setExtractionProgress(null);
@@ -1302,24 +1386,31 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
             playlistType={extractionPlaylist?.type}
             language={settings.language}
             onMinimize={() => {
+              clearModalAutoHideTimer();
               minimizedModalRef.current = true;
+              markRunDismissed(extractionPlaylist?.id, extractionProgress.runId);
               setShowExtractionModal(false);
             }}
             onWatchLive={() => {
+              clearModalAutoHideTimer();
               minimizedModalRef.current = true;
+              markRunDismissed(extractionPlaylist?.id, extractionProgress.runId);
               setShowExtractionModal(false);
               try {
                 window.dispatchEvent(new CustomEvent('achour_navigate_view', { detail: 'live' }));
               } catch {}
             }}
             onPause={() => {
+              clearModalAutoHideTimer();
               if (extractionPlaylist && ExtractionService.isExtracting(extractionPlaylist.id)) {
                 ExtractionService.cancel(extractionPlaylist.id);
               }
             }}
             onClose={() => {
+              clearModalAutoHideTimer();
               if (extractionPlaylist && ExtractionService.isExtracting(extractionPlaylist.id)) {
                 minimizedModalRef.current = true;
+                markRunDismissed(extractionPlaylist.id, extractionProgress.runId);
               } else {
                 setExtractionProgress(null);
               }
@@ -1327,11 +1418,14 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
             }}
             onResume={async () => {
               if (extractionPlaylist) {
+                clearModalAutoHideTimer();
                 minimizedModalRef.current = false;
                 setShowExtractionModal(true);
                 await ExtractionService.extract(extractionPlaylist, (p) => {
+                  if (p.runId) activeRunIdRef.current = p.runId;
                   setExtractionProgress(p);
                   if (p.stage === 'completed') {
+                    clearModalAutoHideTimer();
                     setTimeout(() => {
                       setShowExtractionModal(false);
                       setExtractionProgress(null);
@@ -1342,11 +1436,14 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
             }}
             onRetry={async () => {
               if (extractionPlaylist) {
+                clearModalAutoHideTimer();
                 minimizedModalRef.current = false;
                 setShowExtractionModal(true);
                 await ExtractionService.extract(extractionPlaylist, (p) => {
+                  if (p.runId) activeRunIdRef.current = p.runId;
                   setExtractionProgress(p);
                   if (p.stage === 'completed') {
+                    clearModalAutoHideTimer();
                     setTimeout(() => {
                       setShowExtractionModal(false);
                       setExtractionProgress(null);

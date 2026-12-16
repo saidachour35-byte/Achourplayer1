@@ -366,6 +366,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
   const preDispatchedStreamKeyRef = useRef<string>('');
   const failedPlaybackKeyRef = useRef<string>('');
   const endedPlaybackKeyRef = useRef<string>('');
+  const completedStreamKeyRef = useRef<string>('');
   const pendingSeekSecRef = useRef<number>(0);
   const shouldAutoPlayRef = useRef<boolean>(true);
   const waitingForPromptRef = useRef<boolean>(false);
@@ -578,6 +579,8 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
   const flushCurrentProgress = useCallback((notify = false, explicitPosSec?: number, explicitDurSec?: number) => {
     const target = progressTargetRef.current;
     if (!target || target.isLive || !target.streamId || waitingForPromptRef.current) return;
+    const currentStreamKey = `${target.mediaType}:${target.playlistId}:${target.seriesId || ''}:${target.streamId}`;
+    if (completedStreamKeyRef.current && completedStreamKeyRef.current === currentStreamKey) return;
 
     const native = typeof window !== 'undefined' ? (window as any).AchourNative : null;
     const isNative = isNativeApp() && !!native;
@@ -847,6 +850,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
     setCurrentTime(0);
     setDuration(0);
     lastSavedProgressSecRef.current = -1;
+    completedStreamKeyRef.current = '';
     livePlaybackPosRef.current = 0;
     livePlaybackDurRef.current = 0;
     pendingSeekSecRef.current = 0;
@@ -1083,17 +1087,19 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
               endedPlaybackKeyRef.current = playbackKey;
               setIsPlaying(false);
               if (progressTargetRef.current) {
+                const t = progressTargetRef.current;
+                completedStreamKeyRef.current = `${t.mediaType}:${t.playlistId}:${t.seriesId || ''}:${t.streamId}`;
                 markVodCompleted({
-                  mediaType: progressTargetRef.current.mediaType,
-                  playlistId: progressTargetRef.current.playlistId,
-                  streamId: progressTargetRef.current.streamId,
-                  seriesId: progressTargetRef.current.seriesId,
-                  episodeId: progressTargetRef.current.episodeId,
-                  seasonNum: progressTargetRef.current.seasonNum,
-                  episodeNum: progressTargetRef.current.episodeNum,
-                  episodeTitle: progressTargetRef.current.episodeTitle,
+                  mediaType: t.mediaType,
+                  playlistId: t.playlistId,
+                  streamId: t.streamId,
+                  seriesId: t.seriesId,
+                  episodeId: t.episodeId,
+                  seasonNum: t.seasonNum,
+                  episodeNum: t.episodeNum,
+                  episodeTitle: t.episodeTitle,
                   durationSec: Number.isFinite(dur) ? dur : livePlaybackDurRef.current,
-                  legacyEpisodeIndex: progressTargetRef.current.legacyEpisodeIndex
+                  legacyEpisodeIndex: t.legacyEpisodeIndex
                 });
               }
               if (isSeries && resolvedEpisodeIndex < (vodEpisodes.length - 1)) {
@@ -1614,6 +1620,13 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
         livePlaybackPosRef.current = video.currentTime;
         setCurrentTime(video.currentTime);
         const curSec = Math.floor(video.currentTime);
+        if (curSec >= 1 && activeStreamUrl) {
+          const playKey = `${vodId}__${resolvedEpisodeIndex}__${activeStreamUrl}`;
+          if (startedPlaybackKeyRef.current !== playKey && !waitingForPromptRef.current) {
+            startedPlaybackKeyRef.current = playKey;
+            onPlaybackStartedRef.current?.(activeVodRef.current);
+          }
+        }
         if (
           !isLive &&
           !waitingForPromptRef.current &&
@@ -1638,17 +1651,19 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
     const handleEnded = () => {
       setIsPlaying(false);
       if (!isLive && progressTargetRef.current) {
+        const t = progressTargetRef.current;
+        completedStreamKeyRef.current = `${t.mediaType}:${t.playlistId}:${t.seriesId || ''}:${t.streamId}`;
         markVodCompleted({
-          mediaType: progressTargetRef.current.mediaType,
-          playlistId: progressTargetRef.current.playlistId,
-          streamId: progressTargetRef.current.streamId,
-          seriesId: progressTargetRef.current.seriesId,
-          episodeId: progressTargetRef.current.episodeId,
-          seasonNum: progressTargetRef.current.seasonNum,
-          episodeNum: progressTargetRef.current.episodeNum,
-          episodeTitle: progressTargetRef.current.episodeTitle,
+          mediaType: t.mediaType,
+          playlistId: t.playlistId,
+          streamId: t.streamId,
+          seriesId: t.seriesId,
+          episodeId: t.episodeId,
+          seasonNum: t.seasonNum,
+          episodeNum: t.episodeNum,
+          episodeTitle: t.episodeTitle,
           durationSec: video.duration || livePlaybackDurRef.current,
-          legacyEpisodeIndex: progressTargetRef.current.legacyEpisodeIndex
+          legacyEpisodeIndex: t.legacyEpisodeIndex
         });
       }
       if (isSeries && resolvedEpisodeIndex < (vodEpisodes.length - 1)) {

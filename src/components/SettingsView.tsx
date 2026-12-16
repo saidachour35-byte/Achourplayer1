@@ -262,7 +262,6 @@ export default function SettingsView({ onBack, settings, onUpdateSettings, userI
   });
   const [externalInstallMap, setExternalInstallMap] = useState<Record<string, boolean | 'unknown'>>({});
   const [bgPage, setBgPage] = useState(0);
-  const [catPage, setCatPage] = useState(0);
   const [hiddenChannels, setHiddenChannels] = useState<HiddenChannelRecord[]>(() => readHiddenChannels());
   const [hiddenChSearch, setHiddenChSearch] = useState('');
   const [hiddenChPage, setHiddenChPage] = useState(0);
@@ -446,7 +445,7 @@ export default function SettingsView({ onBack, settings, onUpdateSettings, userI
       }
     }, 40);
     return () => clearTimeout(tmr);
-  }, [bgPage, catPage, hiddenChPage, hiddenChannels.length]);
+  }, [bgPage, hiddenChPage, hiddenChannels.length]);
 
   // TV Remote D-Pad Navigation for SettingsView (capture phase avoids double-handling)
   useEffect(() => {
@@ -898,12 +897,7 @@ export default function SettingsView({ onBack, settings, onUpdateSettings, userI
     }
     setCatSearch('');
     setCatFilterTab('all');
-    setCatPage(0);
   }, [subView]);
-
-  useEffect(() => {
-    setCatPage(0);
-  }, [catSearch, catFilterTab]);
 
   useEffect(() => {
     setHiddenChPage(0);
@@ -1892,7 +1886,7 @@ export default function SettingsView({ onBack, settings, onUpdateSettings, userI
 
 
 
-  // SUBVIEWS: CATEGORY MANAGEMENT (Paginated 48/page to prevent 1000+ DOM node lag on Fire TV)
+  // SUBVIEWS: CATEGORY MANAGEMENT (Single unified list with all categories displayed without pagination)
   if (subView.startsWith('categories-')) {
     const type = subView.split('-')[1] as 'live' | 'movie' | 'series';
     const titleKey = type === 'live' ? 'hide_live_categories' : type === 'movie' ? 'hide_movie_categories' : 'hide_series_categories';
@@ -1901,14 +1895,6 @@ export default function SettingsView({ onBack, settings, onUpdateSettings, userI
     if (type === 'series') hiddenList = settings.hiddenSeriesCategories || [];
     const hiddenCountInThisView = categories.filter(c => hiddenList.includes(c.category_id) || hiddenList.includes(c.category_name)).length;
     const visibleCountInThisView = categories.length - hiddenCountInThisView;
-
-    const CAT_PAGE_SIZE = 48;
-    const totalCatPages = Math.max(1, Math.ceil(filteredCategories.length / CAT_PAGE_SIZE));
-    const safeCatPage = Math.max(0, Math.min(catPage, totalCatPages - 1));
-    const pagedCategories = filteredCategories.slice(
-      safeCatPage * CAT_PAGE_SIZE,
-      (safeCatPage + 1) * CAT_PAGE_SIZE
-    );
 
     return (
       <SubViewContainer title={t(titleKey)} onBack={() => setSubView('main')} isRtl={isRtl} backLabel={t('back')}>
@@ -1984,38 +1970,6 @@ export default function SettingsView({ onBack, settings, onUpdateSettings, userI
             </div>
           </div>
 
-          {totalCatPages > 1 && (
-            <div className={`flex items-center justify-between gap-2 bg-white/[0.04] px-3 py-1.5 rounded-2xl border border-white/10 shrink-0 ${isRtl ? 'flex-row-reverse' : ''}`}>
-              <span className="text-xs font-medium text-zinc-300">
-                {t('cat_page_info', { page: safeCatPage + 1, total: totalCatPages, count: filteredCategories.length })}
-              </span>
-              <div className={`flex items-center gap-2 ${isRtl ? 'flex-row-reverse' : ''}`}>
-                <button
-                  type="button"
-                  data-tv-focusable="true"
-                  tabIndex={0}
-                  disabled={safeCatPage <= 0}
-                  onClick={() => setCatPage((p) => Math.max(0, p - 1))}
-                  className="px-3 py-1 rounded-xl bg-white/10 hover:bg-gold hover:text-black disabled:opacity-35 text-white text-xs font-medium flex items-center gap-1 cursor-pointer transition-none"
-                >
-                  {isRtl ? <ChevronRight size={14} /> : <ChevronLeft size={14} />}
-                  <span>{t('prev_label')}</span>
-                </button>
-                <button
-                  type="button"
-                  data-tv-focusable="true"
-                  tabIndex={0}
-                  disabled={safeCatPage >= totalCatPages - 1}
-                  onClick={() => setCatPage((p) => Math.min(totalCatPages - 1, p + 1))}
-                  className="px-3 py-1 rounded-xl bg-white/10 hover:bg-gold hover:text-black disabled:opacity-35 text-white text-xs font-medium flex items-center gap-1 cursor-pointer transition-none"
-                >
-                  <span>{t('next_label')}</span>
-                  {isRtl ? <ChevronLeft size={14} /> : <ChevronRight size={14} />}
-                </button>
-              </div>
-            </div>
-          )}
-
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
             {catLoading ? (
               <div className="col-span-full py-10 flex flex-col items-center justify-center gap-3">
@@ -2028,11 +1982,11 @@ export default function SettingsView({ onBack, settings, onUpdateSettings, userI
                 <p className="text-zinc-300 text-sm">{t('no_channels')}</p>
               </div>
             ) : (
-              pagedCategories.map((cat, idx) => {
+              filteredCategories.map((cat, idx) => {
                 const isHidden = hiddenList.includes(cat.category_id) || hiddenList.includes(cat.category_name);
                 return (
                   <button
-                    key={`${cat.category_id}-${safeCatPage}-${idx}`}
+                    key={`${cat.category_id}-${idx}`}
                     data-tv-focusable="true"
                     tabIndex={0}
                     onClick={() => toggleCategoryVisibility(cat.category_id)}

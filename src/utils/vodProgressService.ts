@@ -1,10 +1,9 @@
-// VOD & Series Progress Persistence Service for Achour Player (Continue Watching)
 import { ParsedChannel } from '../components/LivePlayer';
+import { initDB } from '../lib/db';
 
 export const MIN_RESUME_POSITION_SEC = 5;
 export const MIN_RESUME_POS_SEC = 5;
 export const MIN_COMPLETION_POS_SEC = 300;
-export const CONTINUE_WATCHING_CAT_ID = 'continue_watching';
 
 export interface VodProgressSnapshot {
   mediaTitle?: string;
@@ -70,13 +69,67 @@ const buildRecordKey = (
   return `${pid}_movie_${cleanSid}`;
 };
 
-// In-memory master progress dictionary
+// In-memory master progress dictionary + tombstones & serialized IDB writes
 let inMemoryStore: Record<string, VodProgressRecord> | null = null;
+let idbProgressHydrated = false;
+const deletedProgressKeys = new Set<string>();
+const clearedTypeEpochs: Partial<Record<'movie' | 'series', number>> = {};
+let idbWriteQueue: Promise<void> = Promise.resolve();
+
+const enqueueIdbProgressWrite = (storeSnapshot: Record<string, VodProgressRecord>) => {
+  idbWriteQueue = idbWriteQueue
+    .then(async () => {
+      const db = await initDB();
+      await db.put('metadata', {
+        id: 'achour_vod_progress_store',
+        store: storeSnapshot,
+        updatedAt: Date.now()
+      });
+    })
+    .catch(() => {});
+};
+
+const hydrateVodProgressFromIDB = () => {
+  if (idbProgressHydrated || typeof window === 'undefined') return;
+  idbProgressHydrated = true;
+
+  initDB()
+    .then(async (db) => {
+      const rec = await db.get('metadata', 'achour_vod_progress_store');
+      if (rec && rec.store && typeof rec.store === 'object') {
+        const store = getProgressStore();
+        let changed = false;
+        for (const k of Object.keys(rec.store)) {
+          if (deletedProgressKeys.has(k)) continue;
+          const incoming = rec.store[k] as VodProgressRecord;
+          if (!incoming || !incoming.streamId) continue;
+          const typeClearEpoch = clearedTypeEpochs[incoming.mediaType];
+          if (typeClearEpoch && (incoming.updatedAt || 0) <= typeClearEpoch) continue;
+          const existing = store[k];
+          if (!existing || (incoming.updatedAt || 0) > (existing.updatedAt || 0)) {
+            store[k] = incoming;
+            changed = true;
+          }
+        }
+        inMemoryStore = store;
+        if (changed) {
+          try {
+            localStorage.setItem('achour_vod_progress', JSON.stringify(store));
+          } catch {}
+          try {
+            window.dispatchEvent(new CustomEvent('achour_vod_progress_changed', { detail: { hydrated: true } }));
+          } catch {}
+        }
+      }
+    })
+    .catch(() => {});
+};
 
 const getProgressStore = (): Record<string, VodProgressRecord> => {
   if (inMemoryStore !== null) {
     return inMemoryStore;
   }
+  hydrateVodProgressFromIDB();
 
   const store: Record<string, VodProgressRecord> = {};
   if (typeof window === 'undefined') {
@@ -85,7 +138,6 @@ const getProgressStore = (): Record<string, VodProgressRecord> => {
   }
 
   try {
-    // 1. Read global store
     const globalRaw = localStorage.getItem('achour_vod_progress');
     if (globalRaw) {
       try {
@@ -96,10 +148,9 @@ const getProgressStore = (): Record<string, VodProgressRecord> => {
       } catch {}
     }
 
-    // 2. Scan per-playlist keys or legacy continue_watching keys without losing any past data
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
-      if (k && (k.startsWith('achour_vod_progress_') || k.startsWith('achour_continue_watching_'))) {
+      if (k && k.startsWith('achour_vod_progress_')) {
         try {
           const val = localStorage.getItem(k);
           if (val) {
@@ -125,6 +176,10 @@ const getProgressStore = (): Record<string, VodProgressRecord> => {
   return store;
 };
 
+if (typeof window !== 'undefined') {
+  hydrateVodProgressFromIDB();
+}
+
 const persistProgressStore = (store: Record<string, VodProgressRecord>, playlistId?: string) => {
   if (typeof window === 'undefined') return;
   inMemoryStore = store;
@@ -143,6 +198,9 @@ const persistProgressStore = (store: Record<string, VodProgressRecord>, playlist
       }
       localStorage.setItem(`achour_vod_progress_${pid}`, JSON.stringify(perPlStore));
     }
+
+    // Permanent serialized persistence in IndexedDB
+    enqueueIdbProgressWrite({ ...store });
   } catch (e) {
     console.warn('[vodProgressService] Failed to persist progress store:', e);
   }
@@ -183,11 +241,15 @@ export const saveVodProgress = (params: {
   if (!streamId || !Number.isFinite(positionSec)) return;
 
   const key = buildRecordKey(playlistId, mediaType, streamId, seriesId, episodeId);
+  deletedProgressKeys.delete(key);
   const store = getProgressStore();
   const existing = store[key];
 
-  // Completed threshold: 95% or within 15 seconds of the end
-  const isCompleted = durationSec > 0 && positionSec >= Math.max(30, durationSec - 15);
+  // Completed threshold: within 15 seconds of the end or >= 95% watched
+  const nearEnd =
+    durationSec > 0 &&
+    (positionSec >= Math.max(10, durationSec - 15) || (durationSec >= 20 && positionSec / durationSec >= 0.95));
+  const isCompleted = nearEnd || Boolean(existing?.completed && durationSec > 0 && positionSec >= Math.max(0, durationSec - 20));
 
   const updatedRecord: VodProgressRecord = {
     id: key,
@@ -280,16 +342,105 @@ export const clearVodProgress = (params: {
   if (typeof window === 'undefined') return;
   const { mediaType, playlistId, streamId, seriesId, episodeId } = params;
   const key = buildRecordKey(playlistId, mediaType, streamId, seriesId, episodeId);
+  deletedProgressKeys.add(key);
   const store = getProgressStore();
 
+  let changed = false;
   if (store[key]) {
     delete store[key];
+    changed = true;
+  }
+
+  // Also clean any fallback matching entries for this entity
+  const cleanSid = cleanVodEntityId(streamId);
+  const pid = playlistId && playlistId !== 'default' ? playlistId : 'global';
+  for (const k of Object.keys(store)) {
+    const rec = store[k];
+    if (!rec || rec.mediaType !== mediaType) continue;
+    const recPidMatch = !playlistId || playlistId === 'default' || rec.playlistId === pid || rec.playlistId === playlistId || rec.playlistId === 'global';
+    if (!recPidMatch) continue;
+    if (mediaType === 'series' && seriesId) {
+      const sId = cleanVodEntityId(seriesId);
+      const epId = cleanVodEntityId(episodeId || streamId);
+      if (rec.seriesId === sId && (rec.episodeId === epId || rec.streamId === epId)) {
+        deletedProgressKeys.add(k);
+        delete store[k];
+        changed = true;
+      }
+    } else if (mediaType === 'movie' && rec.streamId === cleanSid) {
+      deletedProgressKeys.add(k);
+      delete store[k];
+      changed = true;
+    }
+  }
+
+  if (changed) {
     persistProgressStore(store, playlistId);
   }
 
   try {
     window.dispatchEvent(
       new CustomEvent('achour_vod_progress_changed', { detail: { key, cleared: true } })
+    );
+  } catch {}
+};
+
+export const clearSeriesVodProgress = (playlistId: string, seriesId: string): void => {
+  if (typeof window === 'undefined' || !seriesId) return;
+  const sId = cleanVodEntityId(seriesId);
+  const pid = playlistId && playlistId !== 'default' ? playlistId : 'global';
+  const store = getProgressStore();
+  let changed = false;
+
+  for (const k of Object.keys(store)) {
+    const rec = store[k];
+    if (!rec || rec.mediaType !== 'series') continue;
+    const pidMatch = !playlistId || playlistId === 'default' || rec.playlistId === pid || rec.playlistId === playlistId || rec.playlistId === 'global';
+    if (pidMatch && (rec.seriesId === sId || rec.streamId === sId)) {
+      deletedProgressKeys.add(k);
+      delete store[k];
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    persistProgressStore(store, playlistId);
+  }
+
+  try {
+    window.dispatchEvent(
+      new CustomEvent('achour_vod_progress_changed', { detail: { seriesId: sId, cleared: true } })
+    );
+  } catch {}
+};
+
+export const clearAllVodProgressByType = (mediaType: 'movie' | 'series', playlistId?: string): void => {
+  if (typeof window === 'undefined') return;
+  const store = getProgressStore();
+  const pid = playlistId && playlistId !== 'default' ? playlistId : undefined;
+  let changed = false;
+
+  if (!pid) {
+    clearedTypeEpochs[mediaType] = Date.now();
+  }
+
+  for (const k of Object.keys(store)) {
+    const rec = store[k];
+    if (!rec || rec.mediaType !== mediaType) continue;
+    if (!pid || rec.playlistId === pid || rec.playlistId === playlistId || rec.playlistId === 'global') {
+      deletedProgressKeys.add(k);
+      delete store[k];
+      changed = true;
+    }
+  }
+
+  if (changed || !pid) {
+    persistProgressStore(store, playlistId);
+  }
+
+  try {
+    window.dispatchEvent(
+      new CustomEvent('achour_vod_progress_changed', { detail: { mediaType, clearedAll: true } })
     );
   } catch {}
 };
@@ -306,9 +457,11 @@ export const getVodProgress = (query: {
   const { mediaType, playlistId, streamId, seriesId, episodeId } = query;
   if (!streamId) return null;
 
+  const normType = mediaType === 'series' ? 'series' : 'movie';
+  const pid = playlistId && playlistId !== 'default' ? playlistId : 'global';
   const key = buildRecordKey(
-    mediaType === 'series' ? 'series' : 'movie',
-    mediaType === 'series' ? 'series' : 'movie',
+    pid,
+    normType,
     streamId,
     seriesId,
     episodeId
@@ -319,24 +472,31 @@ export const getVodProgress = (query: {
     return store[key];
   }
 
-  // Fallback search across prefixes in case playlist changed or ID format differed slightly
+  // Fallback search prioritizing current playlistId
   const cleanSid = cleanVodEntityId(streamId);
+  const sId = cleanVodEntityId(seriesId || streamId);
+  const epId = cleanVodEntityId(episodeId || streamId);
+  let crossPlaylistMatch: VodProgressRecord | null = null;
+
   for (const k in store) {
     const item = store[k];
-    if (mediaType === 'series' || seriesId) {
-      const sId = cleanVodEntityId(seriesId || streamId);
-      const epId = cleanVodEntityId(episodeId || streamId);
+    if (!item || item.mediaType !== normType) continue;
+    const isSamePl = item.playlistId === pid || item.playlistId === playlistId || item.playlistId === 'global' || pid === 'global';
+
+    if (normType === 'series' || seriesId) {
       if (item.seriesId === sId && (item.episodeId === epId || item.streamId === epId)) {
-        return item;
+        if (isSamePl) return item;
+        if (!crossPlaylistMatch) crossPlaylistMatch = item;
       }
     } else {
       if (item.mediaType === 'movie' && (item.streamId === cleanSid || k.endsWith(`_movie_${cleanSid}`))) {
-        return item;
+        if (isSamePl) return item;
+        if (!crossPlaylistMatch) crossPlaylistMatch = item;
       }
     }
   }
 
-  return null;
+  return crossPlaylistMatch;
 };
 
 export const getSeriesEpisodesProgressMap = (
@@ -347,11 +507,14 @@ export const getSeriesEpisodesProgressMap = (
   if (typeof window === 'undefined' || !seriesId) return result;
 
   const sId = cleanVodEntityId(seriesId);
+  const pid = playlistId && playlistId !== 'default' ? playlistId : 'global';
   const store = getProgressStore();
 
   for (const k in store) {
     const item = store[k];
     if (item.mediaType === 'series' && item.seriesId === sId) {
+      const isSamePl = item.playlistId === pid || item.playlistId === playlistId || item.playlistId === 'global' || pid === 'global';
+      if (!isSamePl) continue;
       const epId = item.episodeId || item.streamId;
       if (epId) {
         result[epId] = item;
@@ -370,13 +533,17 @@ export const getSeriesLastUnfinishedEpisode = (
 ): VodProgressRecord | null => {
   if (typeof window === 'undefined' || !seriesId) return null;
   const sId = cleanVodEntityId(seriesId);
+  const pid = playlistId && playlistId !== 'default' ? playlistId : 'global';
   const store = getProgressStore();
 
   let latestUnfinished: VodProgressRecord | null = null;
   for (const k in store) {
     const item = store[k];
     if (item.mediaType === 'series' && item.seriesId === sId) {
-      if (!item.completed && item.positionSec >= MIN_RESUME_POSITION_SEC) {
+      const isSamePl = item.playlistId === pid || item.playlistId === playlistId || item.playlistId === 'global' || pid === 'global';
+      if (!isSamePl) continue;
+      const nearEnd = item.durationSec > 0 && item.positionSec >= Math.max(10, item.durationSec - 15);
+      if (!item.completed && !nearEnd && item.positionSec >= MIN_RESUME_POSITION_SEC) {
         if (!latestUnfinished || item.updatedAt > latestUnfinished.updatedAt) {
           latestUnfinished = item;
         }
@@ -393,12 +560,15 @@ export const getSeriesLastWatchedEpisode = (
 ): VodProgressRecord | null => {
   if (typeof window === 'undefined' || !seriesId) return null;
   const sId = cleanVodEntityId(seriesId);
+  const pid = playlistId && playlistId !== 'default' ? playlistId : 'global';
   const store = getProgressStore();
 
   let latest: VodProgressRecord | null = null;
   for (const k in store) {
     const item = store[k];
     if (item.mediaType === 'series' && item.seriesId === sId) {
+      const isSamePl = item.playlistId === pid || item.playlistId === playlistId || item.playlistId === 'global' || pid === 'global';
+      if (!isSamePl) continue;
       if (!latest || item.updatedAt > latest.updatedAt) {
         latest = item;
       }
@@ -449,116 +619,4 @@ export const getVodProgressMap = (
     }
   }
   return res;
-};
-
-export const getContinueWatchingItems = (
-  mediaType: 'movie' | 'series',
-  playlistId: string,
-  historyItems?: ParsedChannel[]
-): ParsedChannel[] => {
-  if (typeof window === 'undefined') return [];
-
-  const store = getProgressStore();
-  const historyList = historyItems || [];
-
-  const historyMap = new Map<string, ParsedChannel>();
-  for (const ch of historyList) {
-    const sid = String(ch.stream_id || (ch as any).id || '').trim();
-    if (sid) historyMap.set(sid, ch);
-  }
-
-  if (mediaType === 'movie') {
-    const movieItems: { item: ParsedChannel; updatedAt: number }[] = [];
-
-    for (const k in store) {
-      const rec = store[k];
-      if (rec.mediaType !== 'movie') continue;
-      if (rec.completed) continue;
-      if (rec.positionSec < MIN_RESUME_POSITION_SEC) continue;
-      if (rec.durationSec > 0 && rec.positionSec >= rec.durationSec - 15) continue;
-
-      const sid = rec.streamId;
-      const histMatch = historyMap.get(sid);
-
-      const channelObj: ParsedChannel = {
-        ...(histMatch || {}),
-        stream_id: sid,
-        name: histMatch?.name || rec.snapshot?.mediaTitle || rec.episodeTitle || 'Movie',
-        stream_icon: histMatch?.stream_icon || rec.snapshot?.streamIcon || histMatch?.cover || histMatch?.logo || '',
-        cover: histMatch?.cover || rec.snapshot?.streamIcon || histMatch?.stream_icon || '',
-        logo: histMatch?.logo || rec.snapshot?.streamIcon || '',
-        url: histMatch?.url || rec.snapshot?.mediaUrl || '',
-        category_id: CONTINUE_WATCHING_CAT_ID,
-        category_name: histMatch?.category_name || rec.snapshot?.categoryName || 'Watch It',
-        type: 'movie',
-        rating: histMatch?.rating || rec.snapshot?.rating,
-        releaseDate: histMatch?.releaseDate || rec.snapshot?.releaseDate,
-        duration: histMatch?.duration || rec.snapshot?.durationLabel,
-        progressPositionSec: rec.positionSec,
-        progressDurationSec: rec.durationSec
-      } as any;
-
-      movieItems.push({ item: channelObj, updatedAt: rec.updatedAt || 0 });
-    }
-
-    movieItems.sort((a, b) => b.updatedAt - a.updatedAt);
-    return movieItems.map(m => m.item);
-  }
-
-  // Series: group by seriesId, take the latest unfinished episode
-  const seriesGroups = new Map<string, { latestRec: VodProgressRecord; updatedAt: number }>();
-
-  for (const k in store) {
-    const rec = store[k];
-    if (rec.mediaType !== 'series') continue;
-    if (rec.completed) continue;
-    if (rec.positionSec < MIN_RESUME_POSITION_SEC) continue;
-    if (rec.durationSec > 0 && rec.positionSec >= rec.durationSec - 15) continue;
-
-    const seriesId = rec.seriesId || rec.streamId;
-    if (!seriesId) continue;
-
-    const existingGroup = seriesGroups.get(seriesId);
-    if (!existingGroup || (rec.updatedAt || 0) > existingGroup.updatedAt) {
-      seriesGroups.set(seriesId, {
-        latestRec: rec,
-        updatedAt: rec.updatedAt || 0
-      });
-    }
-  }
-
-  const sortedSeries = Array.from(seriesGroups.values()).sort((a, b) => b.updatedAt - a.updatedAt);
-
-  return sortedSeries.map(({ latestRec }) => {
-    const seriesId = latestRec.seriesId || latestRec.streamId;
-    const histMatch = historyMap.get(seriesId);
-
-    const epLabel = latestRec.seasonNum && latestRec.episodeNum
-      ? `S${String(latestRec.seasonNum).padStart(2, '0')} E${String(latestRec.episodeNum).padStart(2, '0')}`
-      : latestRec.episodeTitle || '';
-
-    const seriesName = histMatch?.name || latestRec.snapshot?.mediaTitle || 'Series';
-
-    return {
-      ...(histMatch || {}),
-      stream_id: seriesId,
-      series_id: seriesId,
-      name: seriesName,
-      stream_icon: histMatch?.stream_icon || latestRec.snapshot?.streamIcon || histMatch?.cover || histMatch?.logo || '',
-      cover: histMatch?.cover || latestRec.snapshot?.streamIcon || histMatch?.stream_icon || '',
-      logo: histMatch?.logo || latestRec.snapshot?.streamIcon || '',
-      url: histMatch?.url || latestRec.snapshot?.mediaUrl || '',
-      category_id: CONTINUE_WATCHING_CAT_ID,
-      category_name: histMatch?.category_name || latestRec.snapshot?.categoryName || 'Watch It',
-      type: 'series',
-      rating: histMatch?.rating || latestRec.snapshot?.rating,
-      releaseDate: histMatch?.releaseDate || latestRec.snapshot?.releaseDate,
-      season: latestRec.seasonNum,
-      episode: latestRec.episodeNum,
-      progressPositionSec: latestRec.positionSec,
-      progressDurationSec: latestRec.durationSec,
-      progressEpisodeId: latestRec.episodeId,
-      progressEpisodeTitle: latestRec.episodeTitle || epLabel
-    } as any;
-  });
 };
