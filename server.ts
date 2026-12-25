@@ -1110,7 +1110,10 @@ app.get('/api/proxy/stream', async (req, res) => {
 
   const abortController = new AbortController();
   let activeUpstreamStream: (NodeJS.ReadableStream & { destroy?: () => void }) | null = null;
-  req.on('close', () => {
+  let clientDisconnected = false;
+  res.on('close', () => {
+    if (res.writableEnded) return;
+    clientDisconnected = true;
     abortController.abort();
     if (activeUpstreamStream) {
       try { activeUpstreamStream.destroy?.(); } catch {}
@@ -1173,29 +1176,45 @@ app.get('/api/proxy/stream', async (req, res) => {
   if (stalkerPortal) forwardedParams.set('stalker_portal', stalkerPortal);
   const forwardedSuffix = forwardedParams.toString() ? `&${forwardedParams.toString()}` : '';
 
+  const toProxiedUrl = (rawRef: string, finalManifestUrl: string): string => {
+    let absSegmentUrl = rawRef;
+    if (!absSegmentUrl.startsWith('http://') && !absSegmentUrl.startsWith('https://')) {
+      try {
+        const base = new URL(finalManifestUrl);
+        const segmentUrlObj = new URL(rawRef, base.href);
+        if (base.search && !segmentUrlObj.search) {
+          segmentUrlObj.search = base.search;
+        }
+        absSegmentUrl = segmentUrlObj.toString();
+      } catch {
+        const lastSlash = finalManifestUrl.lastIndexOf('/');
+        const cleanBase = lastSlash !== -1 ? finalManifestUrl.substring(0, lastSlash + 1) : finalManifestUrl + '/';
+        absSegmentUrl = `${cleanBase}${rawRef.replace(/^\/+/, '')}`;
+      }
+    }
+    return `/api/proxy/stream?url=${encodeURIComponent(absSegmentUrl)}${forwardedSuffix}`;
+  };
+
   const rewriteManifestLines = (manifestText: string, finalManifestUrl: string): string => {
     return manifestText
       .split(/\r?\n/)
       .map(line => {
         const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith('#')) return line;
-
-        let absSegmentUrl = trimmed;
-        if (!absSegmentUrl.startsWith('http://') && !absSegmentUrl.startsWith('https://')) {
-          try {
-            const base = new URL(finalManifestUrl);
-            const segmentUrlObj = new URL(trimmed, base.href);
-            if (base.search && !segmentUrlObj.search) {
-              segmentUrlObj.search = base.search;
-            }
-            absSegmentUrl = segmentUrlObj.toString();
-          } catch {
-            const lastSlash = finalManifestUrl.lastIndexOf('/');
-            const cleanBase = lastSlash !== -1 ? finalManifestUrl.substring(0, lastSlash + 1) : finalManifestUrl + '/';
-            absSegmentUrl = `${cleanBase}${trimmed.replace(/^\/+/, '')}`;
+        if (!trimmed) return line;
+        if (trimmed.startsWith('#')) {
+          // Rewrite URI="..." inside HLS tags (#EXT-X-MEDIA, #EXT-X-KEY, #EXT-X-MAP, etc.)
+          if (trimmed.includes('URI="')) {
+            return line.replace(/URI="([^"]+)"/g, (match, uriVal: string) => {
+              const cleaned = uriVal.trim();
+              if (!cleaned || cleaned.startsWith('data:') || cleaned.includes('/api/proxy/stream')) {
+                return match;
+              }
+              return `URI="${toProxiedUrl(cleaned, finalManifestUrl)}"`;
+            });
           }
+          return line;
         }
-        return `/api/proxy/stream?url=${encodeURIComponent(absSegmentUrl)}${forwardedSuffix}`;
+        return toProxiedUrl(trimmed, finalManifestUrl);
       })
       .join('\n');
   };
@@ -1216,7 +1235,17 @@ app.get('/api/proxy/stream', async (req, res) => {
   let lastStatus = 500;
 
   for (const ua of userAgentsToTry) {
-    if (abortController.signal.aborted) return;
+    if (clientDisconnected || abortController.signal.aborted) return;
+    // Per-attempt wall-clock abort controller (axios `timeout` alone does not reliably bound DNS/TLS stalls)
+    const attemptAbort = new AbortController();
+    let timedOut = false;
+    const onParentAbort = () => attemptAbort.abort();
+    abortController.signal.addEventListener('abort', onParentAbort, { once: true });
+    const attemptTimer = setTimeout(() => {
+      timedOut = true;
+      attemptAbort.abort();
+    }, timeoutMs);
+
     try {
       const headers: Record<string, string> = {
         'User-Agent': ua,
@@ -1251,9 +1280,12 @@ app.get('/api/proxy/stream', async (req, res) => {
           responseType: 'text',
           headers,
           maxRedirects: 10,
-          signal: abortController.signal,
+          signal: attemptAbort.signal,
           validateStatus: (s) => (s >= 200 && s < 400) || s === 884
         });
+
+        clearTimeout(attemptTimer);
+        abortController.signal.removeEventListener('abort', onParentAbort);
 
         if (textRes.status === 404) {
           return res.status(404).send('Stream not found');
@@ -1286,9 +1318,12 @@ app.get('/api/proxy/stream', async (req, res) => {
         timeout: timeoutMs,
         headers,
         maxRedirects: 10,
-        signal: abortController.signal,
+        signal: attemptAbort.signal,
         validateStatus: (s) => s >= 200 && s < 400
       });
+
+      clearTimeout(attemptTimer);
+      abortController.signal.removeEventListener('abort', onParentAbort);
 
       if (!customUa) {
         if (!(globalThis as any).__achourStreamUaCache) {
@@ -1298,7 +1333,7 @@ app.get('/api/proxy/stream', async (req, res) => {
       }
 
       activeUpstreamStream = response.data;
-      if (abortController.signal.aborted) {
+      if (clientDisconnected || abortController.signal.aborted) {
         try { activeUpstreamStream?.destroy?.(); } catch {}
         activeUpstreamStream = null;
         return;
@@ -1337,16 +1372,29 @@ app.get('/api/proxy/stream', async (req, res) => {
       response.data.on('error', () => {});
       return response.data.pipe(res);
     } catch (err: any) {
-      if (axios.isCancel(err) || err.name === 'CanceledError' || abortController.signal.aborted) {
+      clearTimeout(attemptTimer);
+      abortController.signal.removeEventListener('abort', onParentAbort);
+      if (clientDisconnected || abortController.signal.aborted) {
         return; // Client cancelled / switched channel
       }
       lastError = err;
-      lastStatus = err.response?.status || lastStatus;
-      if (lastStatus === 404) break;
+      const errCode = String(err?.code || '').toUpperCase();
+      if (timedOut || errCode === 'ECONNABORTED' || errCode === 'ETIMEDOUT') {
+        lastStatus = 504;
+        break; // Wall-clock timeout reached — do not double-wait with a second UA
+      }
+      if (errCode === 'ENOTFOUND' || errCode === 'EAI_AGAIN' || errCode === 'ECONNREFUSED' || errCode === 'ERR_INVALID_URL') {
+        lastStatus = 502;
+        break; // DNS / refused — retrying UA cannot fix this
+      }
+      lastStatus = err.response?.status || 502;
+      // Only retry alternate User-Agent on statuses that may be UA-filtered
+      const isUaRetryable = lastStatus === 401 || lastStatus === 403 || lastStatus === 406 || lastStatus === 429 || lastStatus === 884;
+      if (!isUaRetryable) break;
     }
   }
 
-  if (res.headersSent || abortController.signal.aborted) return;
+  if (res.headersSent || clientDisconnected || abortController.signal.aborted) return;
 
   const is404 = lastStatus === 404 || (lastError?.message && lastError.message.includes('404'));
   const is884 = lastStatus === 884 || (lastError?.message && lastError.message.includes('884'));

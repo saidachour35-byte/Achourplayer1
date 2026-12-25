@@ -16,11 +16,12 @@ import {
   removeCustomPlayerPackage,
   saveCustomPlayerPackage
 } from '../utils/players';
-import { AppSettings, Language, TimeFormat, ViewMode, VodSortBy, PosterSize, Playlist, LiveBarSize } from '../types';
+import { AppSettings, Language, TimeFormat, ViewMode, VodSortBy, PosterSize, Playlist, LiveBarSize, LiveBarStyle } from '../types';
 import { useI18n } from '../utils/i18n';
 import { formatAppTime } from '../utils/timeFormat';
 import { getPlatformUrl } from '../utils/platform';
 import DesignSubViewContent, { DesignSubViewId } from './DesignSubViews';
+import { LiveBarStylePreview } from './LiveInfoBarStyles';
 import { xtreamFetch } from '../utils/iptv';
 import axios from 'axios';
 import { collection, query, where, getDocs, doc, getDoc, setDoc, serverTimestamp } from 'firebase/firestore';
@@ -106,6 +107,7 @@ type SettingsSubView =
   | 'live-scale'
   | 'vod-scale'
   | 'live-bar-size'
+  | 'live-bar-style'
   | 'seek-step';
 
 export const DEFAULT_PLAYERS = Array.from(new Set([
@@ -261,7 +263,6 @@ export default function SettingsView({ onBack, settings, onUpdateSettings, userI
     return isBuiltInExternal ? 'external' : 'custom';
   });
   const [externalInstallMap, setExternalInstallMap] = useState<Record<string, boolean | 'unknown'>>({});
-  const [bgPage, setBgPage] = useState(0);
   const [hiddenChannels, setHiddenChannels] = useState<HiddenChannelRecord[]>(() => readHiddenChannels());
   const [hiddenChSearch, setHiddenChSearch] = useState('');
   const [hiddenChPage, setHiddenChPage] = useState(0);
@@ -445,7 +446,7 @@ export default function SettingsView({ onBack, settings, onUpdateSettings, userI
       }
     }, 40);
     return () => clearTimeout(tmr);
-  }, [bgPage, hiddenChPage, hiddenChannels.length]);
+  }, [hiddenChPage, hiddenChannels.length]);
 
   // TV Remote D-Pad Navigation for SettingsView (capture phase avoids double-handling)
   useEffect(() => {
@@ -885,11 +886,6 @@ export default function SettingsView({ onBack, settings, onUpdateSettings, userI
     if (subView === 'categories-live') fetchCategories('live');
     if (subView === 'categories-movie') fetchCategories('movie');
     if (subView === 'categories-series') fetchCategories('series');
-    if (subView === 'backgrounds') {
-      const activeBgId = settings.backgroundStyle || 'bg-raouche-rocks-beirut';
-      const activeIdx = APP_BACKGROUNDS.findIndex((b) => b.id === activeBgId);
-      setBgPage(activeIdx >= 0 ? Math.floor(activeIdx / 15) : 0);
-    }
     if (subView === 'hidden-channels') {
       setHiddenChannels(readHiddenChannels());
       setHiddenChSearch('');
@@ -1102,6 +1098,23 @@ export default function SettingsView({ onBack, settings, onUpdateSettings, userI
               ? t('live_bar_compact')
               : t('live_bar_default'),
           action: () => navigateToSubView('live-bar-size')
+        },
+        {
+          icon: LayoutGrid,
+          label: t('live_bar_style'),
+          subLabel:
+            (settings.liveBarStyle || 'default') === 'orb-glass'
+              ? t('live_bar_style_orb')
+              : (settings.liveBarStyle || 'default') === 'hex-arena'
+              ? t('live_bar_style_hex')
+              : (settings.liveBarStyle || 'default') === 'split-hud'
+              ? t('live_bar_style_split')
+              : (settings.liveBarStyle || 'default') === 'floating-pill'
+              ? t('live_bar_style_pill')
+              : (settings.liveBarStyle || 'default') === 'cinema-ribbon'
+              ? t('live_bar_style_ribbon')
+              : t('live_bar_style_default'),
+          action: () => navigateToSubView('live-bar-style')
         },
         { icon: Film, label: t('vod_page_size'), action: () => navigateToSubView('vod-scale') },
         { icon: Clock, label: t('seek_step'), action: () => navigateToSubView('seek-step') },
@@ -1494,6 +1507,91 @@ export default function SettingsView({ onBack, settings, onUpdateSettings, userI
     );
   }
 
+  // SUBVIEW: LIVE FULLSCREEN BAR STYLE (6 Designs: Default + 5 Theme-Synced Styles)
+  if (subView === 'live-bar-style') {
+    const currentBarStyle: LiveBarStyle = settings.liveBarStyle || 'default';
+    const barStyleOptions: Array<{ id: LiveBarStyle; label: string; desc: string }> = [
+      {
+        id: 'default',
+        label: t('live_bar_style_default'),
+        desc: t('live_bar_style_default_desc'),
+      },
+      {
+        id: 'orb-glass',
+        label: t('live_bar_style_orb'),
+        desc: t('live_bar_style_orb_desc'),
+      },
+      {
+        id: 'hex-arena',
+        label: t('live_bar_style_hex'),
+        desc: t('live_bar_style_hex_desc'),
+      },
+      {
+        id: 'split-hud',
+        label: t('live_bar_style_split'),
+        desc: t('live_bar_style_split_desc'),
+      },
+      {
+        id: 'floating-pill',
+        label: t('live_bar_style_pill'),
+        desc: t('live_bar_style_pill_desc'),
+      },
+      {
+        id: 'cinema-ribbon',
+        label: t('live_bar_style_ribbon'),
+        desc: t('live_bar_style_ribbon_desc'),
+      },
+    ];
+    return (
+      <SubViewContainer title={t('live_bar_style_title')} onBack={() => setSubView('main')} isRtl={isRtl} backLabel={t('back')}>
+        <div className="space-y-3 pb-4">
+          <p className="text-xs sm:text-sm text-zinc-300">
+            {t('live_bar_style_hint')}
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            {barStyleOptions.map((opt) => {
+              const isActive = currentBarStyle === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  data-tv-focusable="true"
+                  tabIndex={0}
+                  onClick={() => {
+                    updateSetting('liveBarStyle', opt.id);
+                    setSubView('main');
+                  }}
+                  className={`p-3.5 rounded-2xl border transition-none flex flex-col gap-2.5 cursor-pointer ${
+                    isActive
+                      ? 'border-gold bg-gold/15 shadow-[0_0_16px_var(--theme-glow)]'
+                      : 'border-white/10 bg-white/[0.04] hover:border-gold/45 hover:bg-white/[0.08]'
+                  } ${isRtl ? 'text-right' : 'text-left'}`}
+                >
+                  <LiveBarStylePreview styleId={opt.id} />
+                  <div className="flex items-center justify-between gap-2 w-full">
+                    <div className="min-w-0">
+                      <h3 className="text-sm sm:text-base font-semibold achour-glossy-title truncate">
+                        {opt.label}
+                      </h3>
+                      <p className="text-xs text-zinc-300 truncate mt-0.5">
+                        {opt.desc}
+                      </p>
+                    </div>
+                    {isActive && (
+                      <span className="p-1.5 rounded-full bg-gold text-black shrink-0 shadow">
+                        <Check size={14} />
+                      </span>
+                    )}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </SubViewContainer>
+    );
+  }
+
   // SUBVIEW: SCREEN ZOOM (8 tiles in 4x2 grid + fine tune)
   if (subView === 'screen-zoom') {
     const currentZoom = settings.zoomScale || 100;
@@ -1796,53 +1894,13 @@ export default function SettingsView({ onBack, settings, onUpdateSettings, userI
 
 
 
-  // SUBVIEW: APP BACKGROUNDS (46 Static Natural Wallpapers — paginated 15/page for instant Fire TV rendering)
+  // SUBVIEW: APP BACKGROUNDS (All static natural wallpapers displayed together on one page without pagination)
   if (subView === 'backgrounds') {
-    const BG_PAGE_SIZE = 15;
-    const totalBgPages = Math.max(1, Math.ceil(APP_BACKGROUNDS.length / BG_PAGE_SIZE));
-    const safeBgPage = Math.max(0, Math.min(bgPage, totalBgPages - 1));
-    const pagedBackgrounds = APP_BACKGROUNDS.slice(
-      safeBgPage * BG_PAGE_SIZE,
-      (safeBgPage + 1) * BG_PAGE_SIZE
-    );
-
     return (
       <SubViewContainer title={`${t('app_backgrounds')} (${APP_BACKGROUNDS.length})`} onBack={() => setSubView('main')} isRtl={isRtl} backLabel={t('back')}>
         <div className="flex flex-col gap-3 pb-4">
-          {totalBgPages > 1 && (
-            <div className={`flex items-center justify-between gap-2 bg-white/[0.04] px-3 py-2 rounded-2xl border border-white/10 shrink-0 ${isRtl ? 'flex-row-reverse' : ''}`}>
-              <span className="text-xs sm:text-sm font-medium text-zinc-300">
-                {t('bg_page_info', { page: safeBgPage + 1, total: totalBgPages, count: APP_BACKGROUNDS.length })}
-              </span>
-              <div className={`flex items-center gap-2 ${isRtl ? 'flex-row-reverse' : ''}`}>
-                <button
-                  type="button"
-                  data-tv-focusable="true"
-                  tabIndex={0}
-                  disabled={safeBgPage <= 0}
-                  onClick={() => setBgPage((p) => Math.max(0, p - 1))}
-                  className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-gold hover:text-black disabled:opacity-35 text-white text-xs font-medium flex items-center gap-1 cursor-pointer transition-none"
-                >
-                  {isRtl ? <ChevronRight size={15} /> : <ChevronLeft size={15} />}
-                  <span>{t('prev_label')}</span>
-                </button>
-                <button
-                  type="button"
-                  data-tv-focusable="true"
-                  tabIndex={0}
-                  disabled={safeBgPage >= totalBgPages - 1}
-                  onClick={() => setBgPage((p) => Math.min(totalBgPages - 1, p + 1))}
-                  className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-gold hover:text-black disabled:opacity-35 text-white text-xs font-medium flex items-center gap-1 cursor-pointer transition-none"
-                >
-                  <span>{t('next_label')}</span>
-                  {isRtl ? <ChevronLeft size={15} /> : <ChevronRight size={15} />}
-                </button>
-              </div>
-            </div>
-          )}
-
           <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-5 gap-2.5">
-            {pagedBackgrounds.map((bg) => {
+            {APP_BACKGROUNDS.map((bg) => {
               const isActive = !settings.customBackground && (settings.backgroundStyle || 'bg-raouche-rocks-beirut') === bg.id;
               return (
                 <button

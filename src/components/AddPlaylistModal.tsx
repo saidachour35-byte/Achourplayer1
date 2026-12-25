@@ -415,9 +415,9 @@ export default function AddPlaylistModal({
         role="dialog"
         aria-modal="true"
         data-tv-modal="true"
-        initial={{ opacity: 0, scale: 0.97 }}
-        animate={{ opacity: 1, scale: 1 }}
-        exit={{ opacity: 0, scale: 0.97 }}
+        initial={{ opacity: 0 }}
+        animate={{ opacity: 1 }}
+        exit={{ opacity: 0 }}
         transition={{ duration: 0.08 }}
         onClick={(e) => e.stopPropagation()}
         className={`w-[min(92vw,700px)] max-h-[84vh] achour-glass-modal border-gold/35 rounded-2xl overflow-hidden flex flex-col ${isRtl ? 'font-cairo text-right' : 'text-left'}`}

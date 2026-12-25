@@ -34,16 +34,22 @@ public class MainActivity extends BridgeActivity {
             this.appWebView = webView;
 
             if (webView != null) {
-                webView.setBackgroundColor(Color.parseColor("#020205"));
-                ViewParent parent = webView.getParent();
-                if (parent instanceof View) {
-                    ((View) parent).setBackgroundColor(Color.parseColor("#020205"));
-                }
                 nativeBridge = new AchourNativeBridge(this, webView);
                 webView.addJavascriptInterface(
                     nativeBridge,
                     "AchourNative"
                 );
+                boolean isTvLaunch = nativeBridge.isTvDevice()
+                    || (Build.MANUFACTURER != null
+                        && Build.MANUFACTURER.equalsIgnoreCase("Amazon")
+                        && Build.MODEL != null
+                        && Build.MODEL.toUpperCase(java.util.Locale.US).startsWith("AFT"));
+                int initialWebBg = isTvLaunch ? Color.TRANSPARENT : Color.parseColor("#020205");
+                webView.setBackgroundColor(initialWebBg);
+                ViewParent parent = webView.getParent();
+                if (parent instanceof View) {
+                    ((View) parent).setBackgroundColor(initialWebBg);
+                }
 
                 WebSettings settings = webView.getSettings();
                 settings.setMixedContentMode(

@@ -611,9 +611,6 @@ const LiveMiniEpgCard: React.FC<{
             <span className="text-[9px] font-semibold achour-glossy-text uppercase">
               {isRtl ? 'البرنامج الحالي' : 'Now Playing'}
             </span>
-            <span className="text-[9px] font-sans font-normal tabular-nums achour-glossy-info" dir="ltr">
-              {fmtTime(curProg.start)} - {fmtTime(curProg.stop)}
-            </span>
           </div>
           <p className="text-xs font-medium text-white leading-snug line-clamp-2">
             {curProg.title}
@@ -624,11 +621,16 @@ const LiveMiniEpgCard: React.FC<{
               style={{ width: `${curProgressPct}%` }}
             />
           </div>
-          {remainingMins !== null && (
-            <div className="text-[9px] font-normal font-sans tabular-nums achour-glossy-info">
-              {isRtl ? `متبقي ${remainingMins} دقيقة` : `${remainingMins} min remaining`}
-            </div>
-          )}
+          <div className="flex items-center justify-between gap-2">
+            {remainingMins !== null ? (
+              <span className="text-[9px] font-normal font-sans tabular-nums achour-glossy-info whitespace-nowrap">
+                {isRtl ? `متبقي ${remainingMins} دقيقة` : `${remainingMins} min remaining`}
+              </span>
+            ) : <span />}
+            <span className="text-[9px] font-sans font-normal tabular-nums achour-glossy-info whitespace-nowrap" dir="ltr">
+              {fmtTime(curProg.start)} - {fmtTime(curProg.stop)}
+            </span>
+          </div>
         </div>
       ) : (
         <div className="rounded-xl bg-transparent p-2 text-[10px] font-normal text-zinc-400">
@@ -6398,7 +6400,15 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
           : 'live';
 
     void resolveStalkerPlayback(rawLiveUrl, activePlaylist, mediaHint).then((res) => {
-      if (cancelled || !res?.url) return;
+      if (cancelled) return;
+      if (!res?.url) {
+        setSelectedChannel(prev =>
+          prev && prev.stream_id === targetId && prev.url === targetUrl
+            ? ({ ...prev, streamResolveFailed: true } as any)
+            : prev
+        );
+        return;
+      }
       const patch = {
         url: res.url,
         stream_url: res.url,
@@ -6409,7 +6419,8 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
         isStalker: true,
         preserveExtension: true,
         stalkerMac: res.stalkerMac,
-        stalkerPortal: res.stalkerPortal
+        stalkerPortal: res.stalkerPortal,
+        streamResolveFailed: false
       };
       setSelectedChannel(prev =>
         prev && prev.stream_id === targetId && prev.url === targetUrl
@@ -6421,7 +6432,14 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
           ? { ...prev, ...patch } as any
           : prev
       );
-    }).catch(() => {});
+    }).catch(() => {
+      if (cancelled) return;
+      setSelectedChannel(prev =>
+        prev && prev.stream_id === targetId && prev.url === targetUrl
+          ? ({ ...prev, streamResolveFailed: true } as any)
+          : prev
+      );
+    });
 
     return () => {
       cancelled = true;
@@ -6443,7 +6461,15 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
         : 'live';
 
     void resolveStalkerPlayback(rawVodUrl, activePlaylist, mediaHint).then((res) => {
-      if (cancelled || !res?.url) return;
+      if (cancelled) return;
+      if (!res?.url) {
+        setActiveVodPlayer(prev =>
+          prev && prev.stream_id === targetId && prev.url === targetUrl
+            ? ({ ...prev, streamResolveFailed: true } as any)
+            : prev
+        );
+        return;
+      }
       const patch = {
         url: res.url,
         stream_url: res.url,
@@ -6454,14 +6480,22 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
         isStalker: true,
         preserveExtension: true,
         stalkerMac: res.stalkerMac,
-        stalkerPortal: res.stalkerPortal
+        stalkerPortal: res.stalkerPortal,
+        streamResolveFailed: false
       };
       setActiveVodPlayer(prev =>
         prev && prev.stream_id === targetId && prev.url === targetUrl
           ? { ...prev, ...patch } as any
           : prev
       );
-    }).catch(() => {});
+    }).catch(() => {
+      if (cancelled) return;
+      setActiveVodPlayer(prev =>
+        prev && prev.stream_id === targetId && prev.url === targetUrl
+          ? ({ ...prev, streamResolveFailed: true } as any)
+          : prev
+      );
+    });
 
     return () => {
       cancelled = true;

@@ -1647,7 +1647,9 @@ public class AchourNativePlayerView extends FrameLayout {
         }
 
         // Keep PlayerView fixed during Live channel switches without tearing down SurfaceView.
-        ensurePlayerViewSurface(context, targetUseTexture, false);
+        // Recreate only when transitioning from Live TV to VOD on the single player so the old Live SurfaceView buffer never leaks into VOD.
+        boolean forceRecreateForLiveToVod = !isMultiSlot && playerView != null && configuredForLive && !forLive;
+        ensurePlayerViewSurface(context, targetUseTexture, forceRecreateForLiveToVod);
 
         configuredForLive = forLive;
         videoFallbackStage = Math.max(
@@ -3477,6 +3479,9 @@ public class AchourNativePlayerView extends FrameLayout {
             obj.put("renderedVideoFrames", totalRenderedVideoFrames);
             obj.put("consecutiveDroppedVideoFrames", consecutiveDroppedVideoFrames);
             obj.put("failedRenderer", cachedFailedRenderer != null ? cachedFailedRenderer : "");
+            obj.put("url", (originalRequestedUrl != null && !originalRequestedUrl.isEmpty())
+                    ? originalRequestedUrl
+                    : (currentUrl != null ? currentUrl : ""));
             return obj.toString();
         } catch (Exception ignored) {
             return "{}";
@@ -3548,6 +3553,13 @@ public class AchourNativePlayerView extends FrameLayout {
             playerView.setKeepScreenOn(false);
             playerView.setPlayer(null);
             playerView.setVisibility(View.GONE);
+            if (!isMultiSlot) {
+                // Destroy the hidden SurfaceView buffer on exit so a stale Live TV frame cannot appear when VOD opens later.
+                detachSurfaceDiagnostics();
+                removeView(playerView);
+                playerView = null;
+                contentFrame = null;
+            }
         }
 
         if (player != null) {

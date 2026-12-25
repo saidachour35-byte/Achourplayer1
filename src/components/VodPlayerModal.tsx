@@ -3,6 +3,9 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import Hls from 'hls.js';
+import { RollingResolutionText } from './RollingResolutionText';
+import { CustomLiveInfoBar } from './LiveInfoBarStyles';
+import { LiveBarStyle } from '../types';
 
 import {
   X,
@@ -292,12 +295,16 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
   }, [activeVod, epgData]);
 
   let currentProgPercent = 0;
+  let currentProgRemainingMins: number | null = null;
   if (currentProg && currentProg.start && currentProg.stop) {
     const s = new Date(currentProg.start).getTime();
     const e = new Date(currentProg.stop).getTime();
     const n = liveClock.getTime();
-    if (e > s) {
+    if (Number.isFinite(s) && Number.isFinite(e) && e > s) {
       currentProgPercent = Math.min(100, Math.max(0, ((n - s) / (e - s)) * 100));
+      if (n <= e) {
+        currentProgRemainingMins = Math.max(0, Math.ceil((e - n) / 60000));
+      }
     }
   }
 
@@ -366,6 +373,9 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
   const startedPlaybackKeyRef = useRef<string>('');
   const preDispatchedStreamKeyRef = useRef<string>('');
   const failedPlaybackKeyRef = useRef<string>('');
+  const webFatalReadyRef = useRef<boolean>(false);
+  const webRawFallbackTriedRef = useRef<boolean>(false);
+  const webDirectRetryAttemptedRef = useRef<boolean>(false);
   const endedPlaybackKeyRef = useRef<string>('');
   const completedStreamKeyRef = useRef<string>('');
   const pendingSeekSecRef = useRef<number>(0);
@@ -428,7 +438,99 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
 
   // Playback States
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
+  const [playbackFailed, setPlaybackFailed] = useState<boolean>(false);
+  const playbackFailedRef = useRef<boolean>(false);
+  playbackFailedRef.current = playbackFailed;
   const isPlayingRef = useRef<boolean>(isPlaying);
+
+  const isNativeActive = isNativeApp() && typeof window !== 'undefined' && !!(window as any).AchourNative;
+
+  // Seamless last-frame hold canvas for single-player Web Live switching (zero black/app-bg flash)
+  const holdCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const holdCanvasVisibleRef = useRef<boolean>(false);
+  const holdCanvasTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const holdRvfcRef = useRef<number | null>(null);
+  const isUnmountingRef = useRef<boolean>(false);
+
+  const clearHoldFrame = useCallback(() => {
+    if (holdCanvasTimerRef.current) {
+      clearTimeout(holdCanvasTimerRef.current);
+      holdCanvasTimerRef.current = null;
+    }
+    const v = (activeWebVideoRef.current || videoRef.current) as any;
+    if (holdRvfcRef.current !== null && v && typeof v.cancelVideoFrameCallback === 'function') {
+      try { v.cancelVideoFrameCallback(holdRvfcRef.current); } catch {}
+    }
+    holdRvfcRef.current = null;
+    const canvas = holdCanvasRef.current;
+    if (canvas) {
+      canvas.style.display = 'none';
+      if (holdCanvasVisibleRef.current) {
+        try {
+          const ctx = canvas.getContext('2d');
+          ctx?.clearRect(0, 0, canvas.width, canvas.height);
+        } catch {}
+      }
+    }
+    holdCanvasVisibleRef.current = false;
+  }, []);
+
+  const captureHoldFrame = useCallback((video: HTMLVideoElement | null) => {
+    if (!video || !isLive || isNativeActive || playbackFailedRef.current || isUnmountingRef.current) return;
+    if (video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0 || video.ended) return;
+    const canvas = holdCanvasRef.current;
+    if (!canvas) return;
+    try {
+      if (canvas.width !== video.videoWidth) canvas.width = video.videoWidth;
+      if (canvas.height !== video.videoHeight) canvas.height = video.videoHeight;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      canvas.style.display = 'block';
+      holdCanvasVisibleRef.current = true;
+      if (holdCanvasTimerRef.current) clearTimeout(holdCanvasTimerRef.current);
+      // Hard safety cap so a held previous frame can never remain on screen indefinitely
+      holdCanvasTimerRef.current = setTimeout(() => {
+        clearHoldFrame();
+      }, 15000);
+    } catch {
+      clearHoldFrame();
+    }
+  }, [isLive, isNativeActive, clearHoldFrame]);
+
+  useEffect(() => {
+    if (playbackFailed || !isLive || isNativeActive) {
+      clearHoldFrame();
+    }
+  }, [playbackFailed, isLive, isNativeActive, clearHoldFrame]);
+
+  const resetActiveWebVideo = useCallback(() => {
+    clearHoldFrame();
+    if (hlsRef.current) {
+      try {
+        hlsRef.current.stopLoad();
+        hlsRef.current.detachMedia();
+        hlsRef.current.destroy();
+      } catch {}
+      hlsRef.current = null;
+    }
+    const v = activeWebVideoRef.current || videoRef.current;
+    if (v) {
+      try {
+        v.pause();
+        v.removeAttribute('src');
+        v.load();
+      } catch {}
+    }
+  }, [clearHoldFrame]);
+
+  useEffect(() => {
+    isUnmountingRef.current = false;
+    return () => {
+      isUnmountingRef.current = true;
+      resetActiveWebVideo();
+    };
+  }, [resetActiveWebVideo]);
   isPlayingRef.current = isPlaying;
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [duration, setDuration] = useState<number>(0);
@@ -531,8 +633,6 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
   const vodId = cleanVodOrEpId || activeVod.id || activeVod.stream_id || activeVod.title || 'vod_1';
   const streamUrl = activeVod.stream_url || activeVod.url || activeVod.direct_source || '';
   const rawActiveStreamUrl = activeVod.url || activeVod.stream_url || currentEpisode?.stream_url || currentEpisode?.url || currentEpisode?.direct_source || streamUrl;
-
-  const isNativeActive = isNativeApp() && typeof window !== 'undefined' && !!(window as any).AchourNative;
 
   const liveBarLogoUrl = String(activeVod.stream_icon || activeVod.logo || activeVod.cover || '').trim();
   const vodBarPosterUrl = String(activeVod.stream_icon || activeVod.cover || activeVod.logo || '').trim();
@@ -811,7 +911,17 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
     const native = typeof window !== 'undefined' ? (window as any).AchourNative : null;
     const isNative = isNativeApp() && !!native;
 
+    const resolveFailed = Boolean((activeVodRef.current as any)?.streamResolveFailed);
     if (!activeStreamUrl || isStalkerPlayableRef(rawActiveStreamUrl) || activeStreamUrl.startsWith('stalker://')) {
+      if (!isNative) {
+        resetActiveWebVideo();
+      }
+      if (resolveFailed) {
+        setPlaybackFailed(true);
+        onPlaybackFailedRef.current?.(activeVodRef.current);
+      } else {
+        setPlaybackFailed(false);
+      }
       return () => { effectActive = false; };
     }
 
@@ -848,6 +958,10 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
     setSelectedAudioTrack(prev => (prev === -1 ? prev : -1));
     setSelectedSubtitle(prev => (prev === -1 ? prev : -1));
     setRealResolution(prev => (prev ? '' : prev));
+    setPlaybackFailed(false);
+    webFatalReadyRef.current = false;
+    webRawFallbackTriedRef.current = false;
+    webDirectRetryAttemptedRef.current = false;
     setShowResumePrompt(false);
     setShowAutoNextPrompt(false);
     setSavedResumeTime(0);
@@ -1046,10 +1160,19 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
 
           if (nativePlaying) {
             failedPlaybackKeyRef.current = '';
+            setPlaybackFailed(prev => (prev ? false : prev));
           }
 
-          if (nativeHasError && failedPlaybackKeyRef.current !== playbackKey) {
+          const snapUrl = typeof nativeSnap?.url === 'string' ? nativeSnap.url.trim() : '';
+          const snapState = typeof nativeSnap?.playbackState === 'string' ? nativeSnap.playbackState.toUpperCase() : '';
+          const snapMatchesActive =
+            Boolean(snapUrl) &&
+            (snapUrl === activeStreamUrl.trim() ||
+              (Boolean(rawActiveStreamUrl) && snapUrl === rawActiveStreamUrl.trim()));
+
+          if (nativeHasError && snapState === 'ERROR' && !nativePlaying && snapMatchesActive && failedPlaybackKeyRef.current !== playbackKey) {
             failedPlaybackKeyRef.current = playbackKey;
+            setPlaybackFailed(true);
             console.error('[AchourNativePlaybackFailed]', {
               title: displayTitle,
               isLive,
@@ -1236,8 +1359,159 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
       hls.attachMedia(video);
       hls.loadSource(activeStreamUrl);
 
+      // Activity-aware startup & NO SIGNAL monitor (distinguishes active slow streams from dead/silent ones)
+      const startedAt = Date.now();
+      let lastProgressAt = startedAt;
+      let hasManifest = false;
+      let hasMediaData = false;
+      let hasRealPlayback = false;
+      let webStartupRetried = false;
+      let terminalErrorSeen = false;
+      let inFallback = false;
+      let fallbackStartedAt = 0;
+      let lastBufferedEnd = 0;
+      let startupMonitorTimer: ReturnType<typeof setInterval> | null = null;
+
+      const stopStartupMonitor = () => {
+        if (startupMonitorTimer) {
+          clearInterval(startupMonitorTimer);
+          startupMonitorTimer = null;
+        }
+      };
+
+      const markRealPlaybackStarted = () => {
+        if (!isCurrentPlayback()) return;
+        hasRealPlayback = true;
+        lastProgressAt = Date.now();
+        stopStartupMonitor();
+        clearHoldFrame();
+      };
+
+      const markStreamProgress = (hasMedia = false) => {
+        if (!isCurrentPlayback()) return;
+        lastProgressAt = Date.now();
+        if (hasMedia) hasMediaData = true;
+      };
+
+      const reportFatalWebFailure = () => {
+        if (!isCurrentPlayback()) return;
+        stopStartupMonitor();
+        clearHoldFrame();
+        const failKey = `${vodId}__${resolvedEpisodeIndex}__${activeStreamUrl}`;
+        if (failedPlaybackKeyRef.current !== failKey) {
+          failedPlaybackKeyRef.current = failKey;
+          setPlaybackFailed(true);
+          onPlaybackFailedRef.current?.(activeVodRef.current);
+        }
+      };
+
+      const bindFirstFrameCallback = () => {
+        const vAny = video as any;
+        if (typeof vAny.requestVideoFrameCallback === 'function') {
+          if (holdRvfcRef.current !== null && typeof vAny.cancelVideoFrameCallback === 'function') {
+            try { vAny.cancelVideoFrameCallback(holdRvfcRef.current); } catch {}
+          }
+          holdRvfcRef.current = vAny.requestVideoFrameCallback(() => {
+            holdRvfcRef.current = null;
+            if (!isCurrentPlayback()) return;
+            if (video.readyState >= 2 && video.videoWidth > 0) {
+              markRealPlaybackStarted();
+            } else {
+              bindFirstFrameCallback();
+            }
+          });
+        }
+      };
+      bindFirstFrameCallback();
+
+      const onVideoStarted = () => {
+        if (video.readyState >= 2) markRealPlaybackStarted();
+      };
+      const onVideoTimeUpdate = () => {
+        if (video.currentTime > 0 && video.readyState >= 2) markRealPlaybackStarted();
+      };
+      const onVideoLoadedMeta = () => markStreamProgress(true);
+      const onVideoCanPlay = () => markStreamProgress(true);
+      const onVideoProgress = () => {
+        try {
+          if (video.buffered && video.buffered.length > 0) {
+            const end = video.buffered.end(video.buffered.length - 1);
+            if (end > lastBufferedEnd) {
+              lastBufferedEnd = end;
+              markStreamProgress(true);
+            }
+          }
+        } catch {}
+      };
+      video.addEventListener('playing', onVideoStarted);
+      video.addEventListener('timeupdate', onVideoTimeUpdate);
+      video.addEventListener('loadedmetadata', onVideoLoadedMeta);
+      video.addEventListener('loadeddata', onVideoLoadedMeta);
+      video.addEventListener('canplay', onVideoCanPlay);
+      video.addEventListener('progress', onVideoProgress);
+
+      if (isLive) {
+        startupMonitorTimer = setInterval(() => {
+          if (!isCurrentPlayback() || hasRealPlayback) {
+            stopStartupMonitor();
+            return;
+          }
+          if (video.currentTime > 0 && video.readyState >= 2) {
+            markRealPlaybackStarted();
+            return;
+          }
+          if (!shouldAutoPlayRef.current || waitingForPromptRef.current) return;
+
+          const now = Date.now();
+          const elapsed = now - startedAt;
+          const idleMs = now - lastProgressAt;
+
+          if (inFallback) {
+            const fbElapsed = now - fallbackStartedAt;
+            if (!hasMediaData && fbElapsed >= 4000) {
+              reportFatalWebFailure();
+            } else if (hasMediaData && idleMs >= 7500 && video.readyState < 2) {
+              reportFatalWebFailure();
+            } else if (fbElapsed >= 18000) {
+              reportFatalWebFailure();
+            }
+            return;
+          }
+
+          if (!hasManifest && !hasMediaData) {
+            if (!webStartupRetried && !terminalErrorSeen && elapsed >= 4500) {
+              webStartupRetried = true;
+              try {
+                hls?.stopLoad();
+                hls?.startLoad(-1);
+              } catch (e) {}
+              video.play().catch(() => {});
+            } else if (elapsed >= 8500) {
+              reportFatalWebFailure();
+            }
+            return;
+          }
+
+          // Active stream (manifest/media data arrived): do not kill slow working channels at 6s;
+          // only fail if genuinely stalled with no new data or ceiling exceeded with zero decoded frames.
+          if (idleMs >= 8000 && video.readyState < 2) {
+            reportFatalWebFailure();
+          } else if (elapsed >= 22000) {
+            reportFatalWebFailure();
+          }
+        }, 500);
+      }
+
+      hls.on(Hls.Events.MANIFEST_LOADED, () => {
+        if (!isCurrentPlayback()) return;
+        hasManifest = true;
+        markStreamProgress(false);
+      });
+
       hls.on(Hls.Events.MANIFEST_PARSED, (_, data) => {
         if (!isCurrentPlayback()) return;
+        hasManifest = true;
+        markStreamProgress(false);
         const qualities = data.levels.map((lvl, index) => ({
           id: index,
           height: lvl.height || 0,
@@ -1302,44 +1576,19 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
         }
       });
 
-      let webStartupRetried = false;
-      let webStartupStarted = false;
-      let webStartupTimer: ReturnType<typeof setTimeout> | null = null;
-      const clearWebStartupWatchdog = () => {
-        webStartupStarted = true;
-        if (webStartupTimer) {
-          clearTimeout(webStartupTimer);
-          webStartupTimer = null;
-        }
-      };
-      const onVideoStarted = () => clearWebStartupWatchdog();
-      const onVideoTimeUpdate = () => {
-        if (video.currentTime > 0) clearWebStartupWatchdog();
-      };
-      video.addEventListener('playing', onVideoStarted);
-      video.addEventListener('canplay', onVideoStarted);
-      video.addEventListener('timeupdate', onVideoTimeUpdate);
+      hls.on(Hls.Events.LEVEL_LOADED, () => {
+        if (!isCurrentPlayback()) return;
+        markStreamProgress(true);
+      });
 
-      if (isLive) {
-        webStartupTimer = setTimeout(() => {
-          if (!isCurrentPlayback() || webStartupStarted || webStartupRetried) return;
-          if (!video || video.currentTime > 0 || !video.paused && video.readyState >= 3) {
-            clearWebStartupWatchdog();
-            return;
-          }
-          if (!shouldAutoPlayRef.current || waitingForPromptRef.current) return;
-          webStartupRetried = true;
-          try {
-            hls?.stopLoad();
-            hls?.startLoad(-1);
-          } catch (e) {}
-          video.play().catch(() => {});
-        }, 5500);
-      }
+      hls.on(Hls.Events.FRAG_LOADING, () => {
+        if (!isCurrentPlayback()) return;
+        if (hasManifest) markStreamProgress(false);
+      });
 
       hls.on(Hls.Events.FRAG_BUFFERED, () => {
         if (!isCurrentPlayback()) return;
-        clearWebStartupWatchdog();
+        markStreamProgress(true);
         if (video.paused && shouldAutoPlayRef.current && !waitingForPromptRef.current) {
           video.play().catch(() => {});
         }
@@ -1347,7 +1596,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
 
       hls.on(Hls.Events.FRAG_PARSED, () => {
         if (!isCurrentPlayback()) return;
-        clearWebStartupWatchdog();
+        markStreamProgress(true);
         if (video.videoWidth > 0 && video.videoHeight > 0) {
           setRealResolution(`${video.videoWidth}x${video.videoHeight}`);
         }
@@ -1379,6 +1628,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
       if (isLive) {
         hls.on(Hls.Events.FRAG_LOADED, (_, data: any) => {
           if (!isCurrentPlayback()) return;
+          markStreamProgress(true);
           const stats = data?.frag?.stats;
           const loadMs = stats ? Math.round((stats.loading?.end || 0) - (stats.loading?.start || 0)) : 0;
           if (loadMs >= 1500) {
@@ -1415,60 +1665,136 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
         }
         if (data.fatal) {
           hlsErrorCount++;
-          console.warn('[VodPlayerModal] HLS Fatal Error:', data.type, data.details, 'count:', hlsErrorCount);
+          const httpStatus = Number((data as any)?.response?.code || 0);
+          const isTerminalHttpError =
+            httpStatus === 400 ||
+            httpStatus === 401 ||
+            httpStatus === 403 ||
+            httpStatus === 404 ||
+            httpStatus === 410 ||
+            httpStatus === 451 ||
+            httpStatus === 500 ||
+            httpStatus === 502 ||
+            httpStatus === 503 ||
+            httpStatus === 504;
+          const isManifestOrLevelFatal =
+            data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR ||
+            data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT ||
+            data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR ||
+            data.details === Hls.ErrorDetails.LEVEL_LOAD_ERROR ||
+            data.details === Hls.ErrorDetails.LEVEL_LOAD_TIMEOUT ||
+            data.details === Hls.ErrorDetails.LEVEL_PARSING_ERROR;
+          const isFragHardFatal =
+            data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR &&
+            (httpStatus === 404 || httpStatus === 410 || httpStatus === 451);
+          const isDefinitelyDeadProxyResponse = isTerminalHttpError && (isManifestOrLevelFatal || isFragHardFatal);
+
+          if (isDefinitelyDeadProxyResponse) {
+            terminalErrorSeen = true;
+          }
+
+          console.warn('[VodPlayerModal] HLS Fatal Error:', data.type, data.details, 'http:', httpStatus, 'count:', hlsErrorCount);
           if (hlsErrorCount <= 2 && data.type === Hls.ErrorTypes.MEDIA_ERROR) {
             try { hls?.recoverMediaError(); } catch (e) {}
-          } else if (hlsErrorCount <= 2 && data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+          } else if (!isDefinitelyDeadProxyResponse && hlsErrorCount <= 1 && data.type === Hls.ErrorTypes.NETWORK_ERROR) {
             try { hls?.startLoad(-1); } catch (e) {}
           } else if (!directFallbackStarted) {
             directFallbackStarted = true;
-            console.warn('[VodPlayerModal] Falling back to direct video element src:', activeStreamUrl);
+            webFatalReadyRef.current = true;
+            webDirectRetryAttemptedRef.current = true;
             try {
               hls?.destroy();
             } catch (e) {}
             hlsRef.current = null;
+
+            // If the proxy already returned a definitive terminal HTTP error on manifest/level/frag,
+            // never waste seconds falling back to the exact same failing proxy URL.
+            const isHttpsPage = typeof window !== 'undefined' && window.location.protocol === 'https:';
+            const canTryRawDirect = Boolean(
+              rawActiveStreamUrl &&
+              rawActiveStreamUrl !== activeStreamUrl &&
+              !webRawFallbackTriedRef.current &&
+              !(isHttpsPage && rawActiveStreamUrl.startsWith('http://'))
+            );
+
+            if (isDefinitelyDeadProxyResponse) {
+              if (canTryRawDirect && video) {
+                webRawFallbackTriedRef.current = true;
+                inFallback = true;
+                fallbackStartedAt = Date.now();
+                hasMediaData = false;
+                lastProgressAt = fallbackStartedAt;
+                video.src = rawActiveStreamUrl;
+                bindFirstFrameCallback();
+                if (shouldAutoPlayRef.current && !waitingForPromptRef.current && isCurrentPlayback()) {
+                  video.play().catch(rawErr => {
+                    if (!isCurrentPlayback()) return;
+                    if (rawErr?.name === 'AbortError' || rawErr?.name === 'NotAllowedError') return;
+                    const rawHasMediaErr = Boolean(video.error && video.error.code !== 1);
+                    if (rawErr?.name === 'NotSupportedError' || rawHasMediaErr) {
+                      reportFatalWebFailure();
+                    }
+                  });
+                }
+              } else {
+                reportFatalWebFailure();
+              }
+              return;
+            }
+
+            console.warn('[VodPlayerModal] Falling back to direct video element src:', activeStreamUrl);
             if (video) {
+              inFallback = true;
+              fallbackStartedAt = Date.now();
+              hasMediaData = false;
+              lastProgressAt = fallbackStartedAt;
               video.src = activeStreamUrl || rawActiveStreamUrl;
-              if (isPlaying && isCurrentPlayback()) {
+              bindFirstFrameCallback();
+              if (shouldAutoPlayRef.current && !waitingForPromptRef.current && isCurrentPlayback()) {
                 video.play().catch(err => {
                   if (!isCurrentPlayback()) return;
-                  console.warn('[VodPlayerModal] Direct video play failed, trying raw URL fallback:', err);
-                  if (video && rawActiveStreamUrl && rawActiveStreamUrl !== activeStreamUrl) {
+                  if (err?.name === 'AbortError' || err?.name === 'NotAllowedError') return;
+                  const hasRealMediaError = Boolean(video.error && video.error.code !== 1);
+                  const isUnsupported = err?.name === 'NotSupportedError' || hasRealMediaError;
+                  if (!isUnsupported) return;
+
+                  console.warn('[VodPlayerModal] Direct video play rejected, trying raw URL fallback:', err);
+                  if (canTryRawDirect) {
+                    webRawFallbackTriedRef.current = true;
+                    fallbackStartedAt = Date.now();
+                    lastProgressAt = fallbackStartedAt;
                     video.src = rawActiveStreamUrl;
-                    video.play().catch(() => {
+                    video.play().catch(rawErr => {
                       if (!isCurrentPlayback()) return;
-                      setIsPlaying(false);
-                      const failKey = `${vodId}__${resolvedEpisodeIndex}__${activeStreamUrl}`;
-                      if (failedPlaybackKeyRef.current !== failKey) {
-                        failedPlaybackKeyRef.current = failKey;
-                        onPlaybackFailedRef.current?.(activeVodRef.current);
+                      if (rawErr?.name === 'AbortError' || rawErr?.name === 'NotAllowedError') return;
+                      const rawHasMediaErr = Boolean(video.error && video.error.code !== 1);
+                      if (rawErr?.name === 'NotSupportedError' || rawHasMediaErr) {
+                        reportFatalWebFailure();
                       }
                     });
                   } else {
-                    if (!isCurrentPlayback()) return;
-                    setIsPlaying(false);
-                    const failKey = `${vodId}__${resolvedEpisodeIndex}__${activeStreamUrl}`;
-                    if (failedPlaybackKeyRef.current !== failKey) {
-                      failedPlaybackKeyRef.current = failKey;
-                      onPlaybackFailedRef.current?.(activeVodRef.current);
-                    }
+                    reportFatalWebFailure();
                   }
                 });
               }
+            } else {
+              reportFatalWebFailure();
             }
           }
         }
       });
 
       return () => {
+        // Snapshot the current decoded live frame BEFORE tearing down hls/video so switching is seamless
+        captureHoldFrame(video);
         effectActive = false;
-        if (webStartupTimer) {
-          clearTimeout(webStartupTimer);
-          webStartupTimer = null;
-        }
+        stopStartupMonitor();
         video.removeEventListener('playing', onVideoStarted);
-        video.removeEventListener('canplay', onVideoStarted);
         video.removeEventListener('timeupdate', onVideoTimeUpdate);
+        video.removeEventListener('loadedmetadata', onVideoLoadedMeta);
+        video.removeEventListener('loadeddata', onVideoLoadedMeta);
+        video.removeEventListener('canplay', onVideoCanPlay);
+        video.removeEventListener('progress', onVideoProgress);
         if (hlsRef.current) {
           try {
             hlsRef.current.stopLoad();
@@ -1477,7 +1803,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
           } catch (e) {}
           hlsRef.current = null;
         }
-        if (video && video.hasAttribute('src')) {
+        if (video) {
           try {
             video.pause();
             video.removeAttribute('src');
@@ -1486,25 +1812,88 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
         }
       };
     } else {
+      const startedAt = Date.now();
+      let lastProgressAt = startedAt;
+      let hasMediaData = false;
       let directStartupRetried = false;
       let directStartupStarted = false;
-      let directStartupTimer: ReturnType<typeof setTimeout> | null = null;
-      const clearDirectStartupWatchdog = () => {
-        directStartupStarted = true;
-        if (directStartupTimer) {
-          clearTimeout(directStartupTimer);
-          directStartupTimer = null;
+      let lastBufferedEnd = 0;
+      let directMonitorTimer: ReturnType<typeof setInterval> | null = null;
+
+      const stopDirectMonitor = () => {
+        if (directMonitorTimer) {
+          clearInterval(directMonitorTimer);
+          directMonitorTimer = null;
         }
       };
-      const onDirectStarted = () => clearDirectStartupWatchdog();
+      const markDirectStarted = () => {
+        if (!isCurrentPlayback()) return;
+        directStartupStarted = true;
+        lastProgressAt = Date.now();
+        stopDirectMonitor();
+        clearHoldFrame();
+      };
+      const reportDirectFailure = () => {
+        if (!isCurrentPlayback()) return;
+        stopDirectMonitor();
+        clearHoldFrame();
+        const failKey = `${vodId}__${resolvedEpisodeIndex}__${activeStreamUrl}`;
+        if (failedPlaybackKeyRef.current !== failKey) {
+          failedPlaybackKeyRef.current = failKey;
+          setPlaybackFailed(true);
+          onPlaybackFailedRef.current?.(activeVodRef.current);
+        }
+      };
+
+      const bindDirectFrameCallback = () => {
+        const vAny = video as any;
+        if (typeof vAny.requestVideoFrameCallback === 'function') {
+          if (holdRvfcRef.current !== null && typeof vAny.cancelVideoFrameCallback === 'function') {
+            try { vAny.cancelVideoFrameCallback(holdRvfcRef.current); } catch {}
+          }
+          holdRvfcRef.current = vAny.requestVideoFrameCallback(() => {
+            holdRvfcRef.current = null;
+            if (!isCurrentPlayback()) return;
+            if (video.readyState >= 2 && video.videoWidth > 0) {
+              markDirectStarted();
+            } else {
+              bindDirectFrameCallback();
+            }
+          });
+        }
+      };
+
+      const onDirectStarted = () => {
+        if (video.readyState >= 2) markDirectStarted();
+      };
       const onDirectTimeUpdate = () => {
-        if (video.currentTime > 0) clearDirectStartupWatchdog();
+        if (video.currentTime > 0 && video.readyState >= 2) markDirectStarted();
+      };
+      const onDirectMediaData = () => {
+        hasMediaData = true;
+        lastProgressAt = Date.now();
+      };
+      const onDirectProgress = () => {
+        try {
+          if (video.buffered && video.buffered.length > 0) {
+            const end = video.buffered.end(video.buffered.length - 1);
+            if (end > lastBufferedEnd) {
+              lastBufferedEnd = end;
+              hasMediaData = true;
+              lastProgressAt = Date.now();
+            }
+          }
+        } catch {}
       };
       video.addEventListener('playing', onDirectStarted);
-      video.addEventListener('canplay', onDirectStarted);
       video.addEventListener('timeupdate', onDirectTimeUpdate);
+      video.addEventListener('loadedmetadata', onDirectMediaData);
+      video.addEventListener('loadeddata', onDirectMediaData);
+      video.addEventListener('canplay', onDirectMediaData);
+      video.addEventListener('progress', onDirectProgress);
 
       video.src = activeStreamUrl || rawActiveStreamUrl;
+      bindDirectFrameCallback();
       if (shouldAutoPlayRef.current && !waitingForPromptRef.current) {
         video.play().then(() => {
           if (isCurrentPlayback()) setIsPlaying(true);
@@ -1512,33 +1901,57 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
           if (isCurrentPlayback()) setIsPlaying(false);
         });
         if (isLive) {
-          directStartupTimer = setTimeout(() => {
-            if (!isCurrentPlayback() || directStartupStarted || directStartupRetried) return;
-            if (!video || video.currentTime > 0 || (!video.paused && video.readyState >= 3)) {
-              clearDirectStartupWatchdog();
+          directMonitorTimer = setInterval(() => {
+            if (!isCurrentPlayback() || directStartupStarted) {
+              stopDirectMonitor();
+              return;
+            }
+            if (video.currentTime > 0 && video.readyState >= 2) {
+              markDirectStarted();
               return;
             }
             if (!shouldAutoPlayRef.current || waitingForPromptRef.current) return;
-            directStartupRetried = true;
-            try {
-              video.src = activeStreamUrl || rawActiveStreamUrl;
-              video.load();
-              video.play().catch(() => {});
-            } catch (e) {}
-          }, 5500);
+
+            const now = Date.now();
+            const elapsed = now - startedAt;
+            const idleMs = now - lastProgressAt;
+
+            if (!hasMediaData) {
+              if (!directStartupRetried && elapsed >= 4500) {
+                directStartupRetried = true;
+                webDirectRetryAttemptedRef.current = true;
+                try {
+                  video.src = activeStreamUrl || rawActiveStreamUrl;
+                  video.load();
+                  bindDirectFrameCallback();
+                  video.play().catch(() => {});
+                } catch (e) {}
+              } else if (elapsed >= 8500) {
+                reportDirectFailure();
+              }
+              return;
+            }
+
+            if (idleMs >= 8000 && video.readyState < 2) {
+              reportDirectFailure();
+            } else if (elapsed >= 22000) {
+              reportDirectFailure();
+            }
+          }, 500);
         }
       } else {
         video.pause();
       }
       return () => {
+        captureHoldFrame(video);
         effectActive = false;
-        if (directStartupTimer) {
-          clearTimeout(directStartupTimer);
-          directStartupTimer = null;
-        }
+        stopDirectMonitor();
         video.removeEventListener('playing', onDirectStarted);
-        video.removeEventListener('canplay', onDirectStarted);
         video.removeEventListener('timeupdate', onDirectTimeUpdate);
+        video.removeEventListener('loadedmetadata', onDirectMediaData);
+        video.removeEventListener('loadeddata', onDirectMediaData);
+        video.removeEventListener('canplay', onDirectMediaData);
+        video.removeEventListener('progress', onDirectProgress);
         if (!isLive) {
           flushCurrentProgress(true);
         }
@@ -1551,7 +1964,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
         }
       };
     }
-  }, [activeStreamUrl, resolvedEpisodeIndex, vodId, isLive]);
+  }, [activeStreamUrl, resolvedEpisodeIndex, vodId, isLive, (activeVod as any)?.streamResolveFailed]);
 
   // Forward subtitle style customization to native Android Media3 player when active
   useEffect(() => {
@@ -1708,6 +2121,8 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
 
     const handlePlaying = () => {
       if (!activeStreamUrl) return;
+      webFatalReadyRef.current = false;
+      setPlaybackFailed(prev => (prev ? false : prev));
       updateResolutionMeta();
       applyPendingSeek();
       const playKey = `${vodId}__${resolvedEpisodeIndex}__${activeStreamUrl}`;
@@ -1715,6 +2130,10 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
         startedPlaybackKeyRef.current = playKey;
         onPlaybackStartedRef.current?.(activeVodRef.current);
       }
+    };
+
+    const handleLoadedData = () => {
+      updateResolutionMeta();
     };
 
     const handleCanPlay = () => {
@@ -1734,15 +2153,46 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
     const handleVideoError = () => {
       if (!activeStreamUrl || !video.getAttribute('src')) return;
       if (hlsRef.current) return; // HLS handles retries & fallback before reporting fatal failure
+      const mediaErr = video.error;
+      // Ignore aborted or missing error objects (common during channel switches/buffering)
+      if (!mediaErr || mediaErr.code === 1) return;
+
+      // Try raw URL fallback before declaring failure
+      if (rawActiveStreamUrl && rawActiveStreamUrl !== activeStreamUrl && !webRawFallbackTriedRef.current) {
+        webRawFallbackTriedRef.current = true;
+        try {
+          video.src = rawActiveStreamUrl;
+          video.load();
+          if (shouldAutoPlayRef.current && !waitingForPromptRef.current) {
+            video.play().catch(() => {});
+          }
+        } catch {}
+        return;
+      }
+
+      // For Live streams, allow one direct retry before showing NO SIGNAL
+      if (isLive && !webDirectRetryAttemptedRef.current && !webFatalReadyRef.current) {
+        webDirectRetryAttemptedRef.current = true;
+        try {
+          video.src = video.getAttribute('src') || activeStreamUrl;
+          video.load();
+          if (shouldAutoPlayRef.current && !waitingForPromptRef.current) {
+            video.play().catch(() => {});
+          }
+        } catch {}
+        return;
+      }
+
       const failKey = `${vodId}__${resolvedEpisodeIndex}__${activeStreamUrl}`;
       if (failedPlaybackKeyRef.current !== failKey) {
         failedPlaybackKeyRef.current = failKey;
+        setPlaybackFailed(true);
         onPlaybackFailedRef.current?.(activeVodRef.current);
       }
     };
 
     video.addEventListener('loadedmetadata', handleLoadedMetaData);
-    video.addEventListener('loadeddata', updateResolutionMeta);
+    video.addEventListener('loadeddata', handleLoadedData);
     video.addEventListener('canplay', handleCanPlay);
     video.addEventListener('timeupdate', handleTimeUpdate);
     video.addEventListener('play', handlePlayEvent);
@@ -1755,7 +2205,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
     return () => {
       video.removeEventListener('resize', updateResolutionMeta);
       video.removeEventListener('loadedmetadata', handleLoadedMetaData);
-      video.removeEventListener('loadeddata', updateResolutionMeta);
+      video.removeEventListener('loadeddata', handleLoadedData);
       video.removeEventListener('canplay', handleCanPlay);
       video.removeEventListener('timeupdate', handleTimeUpdate);
       video.removeEventListener('play', handlePlayEvent);
@@ -1765,7 +2215,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
       video.removeEventListener('playing', handlePlaying);
       video.removeEventListener('error', handleVideoError);
     };
-  }, [isSeeking, isSeries, isLive, resolvedEpisodeIndex, vodEpisodes.length, vodId, isRtl, activeStreamUrl, flushCurrentProgress]);
+  }, [isSeeking, isSeries, isLive, resolvedEpisodeIndex, vodEpisodes.length, vodId, isRtl, activeStreamUrl, rawActiveStreamUrl, flushCurrentProgress]);
 
   // 3. Auto-Next Countdown
   useEffect(() => {
@@ -2915,6 +3365,15 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
           ))}
         </video>
 
+        {/* Seamless last-frame hold layer during single-player Web Live channel switches */}
+        {!isNativeActive && isLive && (
+          <canvas
+            ref={holdCanvasRef}
+            style={{ display: 'none' }}
+            className={`pointer-events-none absolute inset-0 m-auto z-[2] outline-none border-0 ring-0 shadow-none ${getAspectRatioClass()}`}
+          />
+        )}
+
         <style>{`
           video::cue {
             font-size: ${
@@ -2939,6 +3398,21 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
           }
         `}</style>
 
+
+        {/* 1b. Definitive Playback Failure Overlay (hides stale frame only when channel/video fails) */}
+        {playbackFailed && (
+          <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-[#050509] text-center px-4 pointer-events-none select-none">
+            <Tv className={`${isPreview ? 'w-7 h-7 mb-1.5' : 'w-12 h-12 mb-3'} text-red-400/90`} />
+            <div className={`${isPreview ? 'text-sm tracking-[0.18em]' : 'text-2xl tracking-[0.22em]'} font-bold text-white uppercase`}>
+              NO SIGNAL
+            </div>
+            <div className={`${isPreview ? 'text-[11px] mt-1' : 'text-sm mt-1.5'} font-medium text-zinc-300`}>
+              {isLive
+                ? (isRtl ? 'تعذر تشغيل القناة' : 'Unable to play channel')
+                : (isRtl ? 'تعذر تشغيل الفيديو' : 'Unable to play video')}
+            </div>
+          </div>
+        )}
 
         {/* 2. Sleep Timer Badge */}
         {sleepTimerTimeLeft !== null && !isPreview && showControls && (
@@ -3059,8 +3533,12 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
         {/* 7. Player Centered Floating Glassmorphism Control Bar (Live TV & VOD) */}
         {(() => {
           const liveBarSize = settings?.liveBarSize || 'default';
+          const liveBarStyle: LiveBarStyle = settings?.liveBarStyle || 'default';
           const isLiveFull = isLive && liveBarSize === 'full';
           const isLiveCompact = isLive && liveBarSize === 'compact';
+          const activeAudioTrackObj =
+            audioTracks.find((tr) => tr.id === selectedAudioTrack) || audioTracks[0] || null;
+          const confirmedLiveResolution = formatVideoResolution(realResolution);
           const outerStyle = !isPreview && !isLiveFull
             ? { transform: 'scale(var(--achour-zoom-scale, 0.95))', transformOrigin: 'bottom center' }
             : undefined;
@@ -3100,7 +3578,32 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
                     showControls && !isPreview ? 'pointer-events-auto' : 'pointer-events-none'
                   }`}
                 >
-                  {/* Single Centered Lightly-Dimmed Translucent Live Bar */}
+                  {liveBarStyle !== 'default' ? (
+                    <CustomLiveInfoBar
+                      barStyle={liveBarStyle}
+                      channelNumber={String(channelIndex).padStart(3, '0')}
+                      channelName={activeVod.name || activeVod.title || (isRtl ? 'قناة مباشرة' : 'Live Channel')}
+                      categoryName={activeVod.category_name || activeVod.category || ''}
+                      liveBarLogoUrl={liveBarLogoUrl}
+                      logoFailed={failedLogoUrl === liveBarLogoUrl}
+                      onLogoError={() => setFailedLogoUrl(liveBarLogoUrl)}
+                      logoKey={`${activeVodIdStr}__${liveBarLogoUrl}`}
+                      currentProg={currentProg}
+                      nextProg={nextProg}
+                      currentProgPercent={currentProgPercent}
+                      currentProgRemainingMins={currentProgRemainingMins}
+                      formatTimeHHMM={formatTimeHHMM}
+                      formattedClockTime={formattedClockTime}
+                      formattedClockDate={formattedClockDate}
+                      confirmedResolution={confirmedLiveResolution}
+                      audioMeta={activeAudioTrackObj}
+                      hasSubtitles={subtitles.length > 0}
+                      isLiveCompact={isLiveCompact}
+                      isLiveFull={isLiveFull}
+                      isRtl={isRtl}
+                    />
+                  ) : (
+                  /* Single Centered Lightly-Dimmed Translucent Live Bar */
                   <div
                     className={`w-full achour-glass-bar flex items-center justify-between min-w-0 ${
                       isLiveCompact
@@ -3147,11 +3650,6 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
                         <h2 className={`font-semibold achour-glossy-title truncate leading-tight ${isLiveCompact ? 'text-xs sm:text-base' : 'text-base sm:text-2xl'}`}>
                           {activeVod.name || activeVod.title || (isRtl ? 'قناة مباشرة' : 'Live Channel')}
                         </h2>
-                        {currentProg?.start && currentProg?.stop && (
-                          <span className={`font-sans font-normal tabular-nums achour-glossy-info whitespace-nowrap shrink-0 ${isLiveCompact ? 'text-[10px] sm:text-xs' : 'text-xs sm:text-base'}`}>
-                            {formatTimeHHMM(currentProg.start)} - {formatTimeHHMM(currentProg.stop)}
-                          </span>
-                        )}
                       </div>
                       <div className={`flex items-center justify-between gap-2.5 min-w-0 ${isLiveCompact ? 'mt-0.5' : 'mt-1'}`}>
                         <span className={`font-medium achour-glossy-text truncate ${isLiveCompact ? 'text-[11px] sm:text-xs' : 'text-xs sm:text-lg'}`}>
@@ -3163,11 +3661,32 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
                           </span>
                         )}
                       </div>
-                      <div className={`w-full bg-white/20 rounded-full overflow-hidden ${isLiveCompact ? 'h-1.5 mt-1' : 'h-2 sm:h-2.5 mt-2'}`}>
-                        <div
-                          className="h-full bg-gold rounded-full transition-all duration-300"
-                          style={{ width: `${currentProg ? (currentProgPercent || 5) : 0}%` }}
-                        />
+                      <div className={`w-full flex items-center gap-2 ${isLiveCompact ? 'mt-1' : 'mt-2'}`}>
+                        <div className={`flex-1 min-w-0 bg-white/20 rounded-full overflow-hidden ${isLiveCompact ? 'h-1.5' : 'h-2 sm:h-2.5'}`}>
+                          <div
+                            className="h-full bg-gold rounded-full transition-all duration-300"
+                            style={{ width: `${currentProg ? (currentProgPercent || 5) : 0}%` }}
+                          />
+                        </div>
+                        {currentProg?.start && currentProg?.stop && (
+                          <span
+                            dir="ltr"
+                            className={`font-sans font-normal tabular-nums achour-glossy-info whitespace-nowrap shrink-0 leading-none ${
+                              isLiveCompact ? 'text-[9px] sm:text-[11px]' : 'text-[10px] sm:text-xs'
+                            }`}
+                          >
+                            {formatTimeHHMM(currentProg.start)} - {formatTimeHHMM(currentProg.stop)}
+                          </span>
+                        )}
+                        {currentProgRemainingMins !== null && (
+                          <span
+                            className={`font-sans font-normal tabular-nums achour-glossy-info whitespace-nowrap shrink-0 leading-none ${
+                              isLiveCompact ? 'text-[9px] sm:text-[11px]' : 'text-[10px] sm:text-xs'
+                            }`}
+                          >
+                            {isRtl ? `متبقي ${currentProgRemainingMins} دقيقة` : `${currentProgRemainingMins} min remaining`}
+                          </span>
+                        )}
                       </div>
                     </div>
 
@@ -3183,24 +3702,20 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
 
                     {/* 7. Measured Raw Video Resolution (Direct text on bar, zero box/frame/background) */}
                     {(() => {
-                      const qualityLabel = formatVideoResolution(realResolution) || inferQualityFromMedia(activeVodRef.current);
+                      const confirmedResolution = formatVideoResolution(realResolution);
                       return (
                         <span
-                          aria-hidden={!qualityLabel}
-                          aria-label={qualityLabel || undefined}
+                          aria-label={confirmedResolution || undefined}
                           className={`${
                             isLiveCompact ? 'w-[68px] sm:w-[86px] text-[10px] sm:text-xs' : 'w-[82px] sm:w-[104px] text-xs sm:text-base'
-                          } font-semibold shrink-0 font-sans tabular-nums inline-flex items-center justify-center text-center whitespace-nowrap select-none ${
-                            qualityLabel
-                              ? 'achour-glossy-text'
-                              : 'text-transparent pointer-events-none'
-                          }`}
+                          } font-semibold shrink-0 font-sans tabular-nums inline-flex items-center justify-center text-center whitespace-nowrap select-none`}
                         >
-                          {qualityLabel || '\u00A0'}
+                          <RollingResolutionText value={confirmedResolution} />
                         </span>
                       );
                     })()}
                   </div>
+                  )}
                 </div>
               ) : (
             /* Single Centered Theme-Aware Glassmorphism VOD Bar (Movies & Series) — ZERO scattered outer elements */

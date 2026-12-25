@@ -1254,8 +1254,8 @@ export default function DesignSubViewContent({
 
     return (
       <div className="space-y-6 pb-4">
-        {/* Live Interactive Focus & 40-Shape Preview */}
-        <div className="p-3.5 sm:p-4 rounded-2xl border border-white/15 bg-black/45 space-y-3">
+        {/* Live Interactive Focus & 40-Shape Preview (sticky at top while scrolling) */}
+        <div className="sticky top-0 z-20 p-3 sm:p-4 rounded-2xl border border-white/15 bg-[#0a0d16]/95 shadow-[0_10px_24px_rgba(0,0,0,0.65)] space-y-2.5 sm:space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-semibold achour-glossy-title flex items-center gap-1.5">
               <Eye size={15} className="text-gold" />

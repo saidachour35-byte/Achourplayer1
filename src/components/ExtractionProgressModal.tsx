@@ -142,8 +142,8 @@ export default function ExtractionProgressModal({
       className={`fixed inset-0 z-[100] flex items-center justify-center bg-black/70 achour-modal-backdrop p-4 ${isRtl ? 'font-cairo' : 'font-sans'}`}
     >
       <motion.div
-        initial={{ scale: 0.97, opacity: 0 }}
-        animate={{ scale: 1, opacity: 1 }}
+        initial={{ opacity: 0 }}
+        animate={{ opacity: 1 }}
         transition={{ duration: 0.08 }}
         onClick={(e) => e.stopPropagation()}
         className="w-[min(92vw,620px)] max-h-[82vh] achour-glass-modal border-gold/40 rounded-2xl p-4 sm:p-5 relative overflow-y-auto no-scrollbar"

@@ -8,6 +8,13 @@ export type VodSortBy = 'newest' | 'oldest' | 'alpha' | 'rating';
 export type PosterSize = 'small' | 'medium' | 'large';
 export type PosterFocusStyle = 'classic' | 'gallery-spotlight' | 'neon-glow';
 export type LiveBarSize = 'default' | 'full' | 'compact';
+export type LiveBarStyle =
+  | 'default'
+  | 'orb-glass'
+  | 'hex-arena'
+  | 'split-hud'
+  | 'floating-pill'
+  | 'cinema-ribbon';
 
 export interface Channel {
   id: string;
@@ -111,6 +118,7 @@ export interface AppSettings {
   livePageScale?: number;
   vodPageScale?: number;
   liveBarSize?: LiveBarSize;
+  liveBarStyle?: LiveBarStyle;
   windowScales?: WindowSizeScales;
   multiViewFullSplit?: boolean;
   categoryOrders?: Record<string, string[]>;

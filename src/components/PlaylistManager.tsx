@@ -212,7 +212,7 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
   }, [showExtractionModal, inspectPlaylist, selectedPendingPlaylist, onBack]);
 
   useEffect(() => {
-    const tmr = setTimeout(() => {
+    const rafId = requestAnimationFrame(() => {
       if (inspectPlaylist) {
         const modalRoot = document.querySelector<HTMLElement>('[data-tv-inspect-modal="true"]');
         const preferred =
@@ -225,8 +225,8 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
         }
       }
       ensureInitialFocus();
-    }, 80);
-    return () => clearTimeout(tmr);
+    });
+    return () => cancelAnimationFrame(rafId);
   }, [inspectPlaylist, playlists.length]);
 
   useEffect(() => {
@@ -376,6 +376,14 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
       })).then((hydrated) => {
         if (fetchSeqRef.current !== seq) return;
         const safeHydrated = hydrated.filter(p => !deletedIdsRef.current.has(p.id));
+        const prevMap = new Map(deduped.map((p) => [p.id, p]));
+        const hasExpChange =
+          safeHydrated.length !== deduped.length ||
+          safeHydrated.some((p) => {
+            const prev = prevMap.get(p.id);
+            return !prev || String(prev.expDate ?? '') !== String(p.expDate ?? '');
+          });
+        if (!hasExpChange) return;
         setPlaylists(safeHydrated);
         try {
           localStorage.setItem('achour_local_playlists', JSON.stringify(safeHydrated));
@@ -1228,9 +1236,9 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
               aria-modal="true"
               data-tv-modal="true"
               data-tv-inspect-modal="true"
-              initial={{ scale: 0.97, opacity: 0 }}
-              animate={{ scale: 1, opacity: 1 }}
-              exit={{ scale: 0.97, opacity: 0 }}
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
               transition={{ duration: 0.08 }}
               onClick={(e) => e.stopPropagation()}
               className={`w-[min(92vw,640px)] max-h-[82vh] overflow-y-auto no-scrollbar achour-glass-modal border-gold/40 rounded-2xl p-4 sm:p-5 flex flex-col gap-3 ${isRtl ? 'font-cairo text-right' : 'text-left'}`}

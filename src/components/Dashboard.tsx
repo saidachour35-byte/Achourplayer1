@@ -123,11 +123,31 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
     setRepositionFocusKind(kind);
     setShowRepositionModal(true);
   }, []);
-  const [activePlaylistData, setActivePlaylistData] = useState<Playlist | null>(null);
+  const readInitialActivePlaylist = (): Playlist | null => {
+    try {
+      let deletedIds = new Set<string>();
+      const rawDel = localStorage.getItem('achour_deleted_playlist_ids');
+      const arrDel = rawDel ? JSON.parse(rawDel) : [];
+      if (Array.isArray(arrDel)) deletedIds = new Set(arrDel.filter((x) => typeof x === 'string'));
+      const localSaved = localStorage.getItem('achour_local_playlists');
+      const localListRaw: Playlist[] = localSaved ? JSON.parse(localSaved) : [];
+      const localList: Playlist[] = Array.isArray(localListRaw)
+        ? localListRaw.filter((p) => p?.id && !deletedIds.has(p.id))
+        : [];
+      if (settings.activePlaylistId && !deletedIds.has(settings.activePlaylistId)) {
+        const found = localList.find((p) => p.id === settings.activePlaylistId);
+        if (found) return found;
+      }
+      return localList[0] || null;
+    } catch {
+      return null;
+    }
+  };
+  const [activePlaylistData, setActivePlaylistData] = useState<Playlist | null>(() => readInitialActivePlaylist());
   const [copiedLink, setCopiedLink] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [refreshToast, setRefreshToast] = useState(false);
-  const [activePlaylistName, setActivePlaylistName] = useState<string>('');
+  const [activePlaylistName, setActivePlaylistName] = useState<string>(() => readInitialActivePlaylist()?.name || '');
   const [autoStartChannel, setAutoStartChannel] = useState<any>(null);
   const startupAutoOpenCheckedRef = useRef(false);
   
@@ -693,12 +713,12 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
   // Auto-Initial Focus for TV Remote Navigation once Splash finishes
   useEffect(() => {
     if (startupSplashComplete && currentView === 'home' && !showExtractionModal && !showExitModal && !showAddModal && !showRepositionModal) {
-      const timer = setTimeout(() => {
+      const rafId = requestAnimationFrame(() => {
         if (!getCurrentTVFocus()) {
           ensureInitialFocus();
         }
-      }, 100);
-      return () => clearTimeout(timer);
+      });
+      return () => cancelAnimationFrame(rafId);
     }
   }, [startupSplashComplete, currentView, showExtractionModal, showExitModal, showAddModal, showRepositionModal]);
 
@@ -1353,7 +1373,7 @@ if (currentView === 'settings') return (
         activePlaylistData &&
         activePlaylistData.type !== 'stalker' &&
         !showExtractionModal && (
-        <div className="relative z-20 w-full max-w-3xl mx-auto px-4 mb-2 shrink-0">
+        <div className="absolute top-[74px] sm:top-[82px] left-1/2 -translate-x-1/2 z-30 w-[min(92vw,48rem)] px-4 pointer-events-auto">
           <div className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-2xl bg-transparent">
             <div className="flex items-center gap-3 min-w-0">
               <Clock className="w-5 h-5 text-gold shrink-0" />
@@ -1619,9 +1639,9 @@ if (currentView === 'settings') return (
                 data-tv-modal="true"
                 data-tv-reposition-modal="true"
                 data-achour-window-cat="settings"
-                initial={{ opacity: 0, scale: 0.97 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.97 }}
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
                 transition={{ duration: 0.08 }}
                 onClick={(e) => e.stopPropagation()}
                 className="w-[min(92vw,720px)] max-h-[82vh] overflow-hidden rounded-3xl p-4 sm:p-5 achour-glass-modal border border-gold/45 shadow-2xl flex flex-col gap-3 text-white select-none"
