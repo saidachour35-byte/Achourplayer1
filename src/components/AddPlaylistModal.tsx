@@ -2,7 +2,7 @@ import React, { useState, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { 
   X, Globe, Server, Tv, Lock, Upload, 
-  Check, Eye, EyeOff, ShieldCheck, AlertCircle, Sparkles 
+  Check, Copy, Eye, EyeOff, ShieldCheck, AlertCircle, Sparkles 
 } from 'lucide-react';
 import { collection, doc, setDoc, serverTimestamp } from 'firebase/firestore';
 import { db, sanitizeForFirestore } from '../lib/firebase';
@@ -45,6 +45,40 @@ export default function AddPlaylistModal({
   const [loading, setLoading] = useState(false);
   const [aiLoading, setAiLoading] = useState(false);
   const [error, setError] = useState('');
+  const [copiedField, setCopiedField] = useState<string | null>(null);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const copyFieldText = async (text: string, fieldKey: string) => {
+    if (!text) return;
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch {}
+    if (!copied) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '-9999px';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        ta.setSelectionRange(0, text.length);
+        copied = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {}
+    }
+    if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+    setCopiedField(fieldKey);
+    copiedTimerRef.current = setTimeout(() => {
+      setCopiedField(null);
+      copiedTimerRef.current = null;
+    }, 2000);
+  };
 
   const handleAIScan = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -595,7 +629,20 @@ export default function AddPlaylistModal({
             {tab === 'xtream' && (
               <div className="space-y-3">
                 <div className="space-y-1">
-                  <label className="text-[11px] font-medium text-zinc-400 uppercase tracking-wider">{t('host')}</label>
+                  <div className={`flex items-center justify-between ${isRtl ? 'flex-row-reverse' : ''}`}>
+                    <label className="text-[11px] font-medium text-zinc-400 uppercase tracking-wider">{t('host')}</label>
+                    {host.trim() && (
+                      <button
+                        type="button"
+                        data-tv-focusable="true"
+                        onClick={() => copyFieldText(host, 'host')}
+                        className="text-gold hover:underline flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded cursor-pointer"
+                      >
+                        {copiedField === 'host' ? <Check size={11} /> : <Copy size={11} />}
+                        <span>{copiedField === 'host' ? (isRtl ? 'تم النسخ!' : 'Copied!') : (isRtl ? 'نسخ' : 'Copy')}</span>
+                      </button>
+                    )}
+                  </div>
                   <input
                     type="text"
                     data-tv-focusable="true"
@@ -609,7 +656,20 @@ export default function AddPlaylistModal({
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div className="space-y-1">
-                    <label className="text-[11px] font-medium text-zinc-400 uppercase tracking-wider">{t('username')}</label>
+                    <div className={`flex items-center justify-between ${isRtl ? 'flex-row-reverse' : ''}`}>
+                      <label className="text-[11px] font-medium text-zinc-400 uppercase tracking-wider">{t('username')}</label>
+                      {username.trim() && (
+                        <button
+                          type="button"
+                          data-tv-focusable="true"
+                          onClick={() => copyFieldText(username, 'username')}
+                          className="text-gold hover:underline flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded cursor-pointer"
+                        >
+                          {copiedField === 'username' ? <Check size={11} /> : <Copy size={11} />}
+                          <span>{copiedField === 'username' ? (isRtl ? 'تم النسخ!' : 'Copied!') : (isRtl ? 'نسخ' : 'Copy')}</span>
+                        </button>
+                      )}
+                    </div>
                     <input
                       type="text"
                       data-tv-focusable="true"
@@ -621,7 +681,20 @@ export default function AddPlaylistModal({
                   </div>
 
                   <div className="space-y-1">
-                    <label className="text-[11px] font-medium text-zinc-400 uppercase tracking-wider">{t('password')}</label>
+                    <div className={`flex items-center justify-between ${isRtl ? 'flex-row-reverse' : ''}`}>
+                      <label className="text-[11px] font-medium text-zinc-400 uppercase tracking-wider">{t('password')}</label>
+                      {password && (
+                        <button
+                          type="button"
+                          data-tv-focusable="true"
+                          onClick={() => copyFieldText(password, 'password')}
+                          className="text-gold hover:underline flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded cursor-pointer"
+                        >
+                          {copiedField === 'password' ? <Check size={11} /> : <Copy size={11} />}
+                          <span>{copiedField === 'password' ? (isRtl ? 'تم النسخ!' : 'Copied!') : (isRtl ? 'نسخ كلمة المرور' : 'Copy Password')}</span>
+                        </button>
+                      )}
+                    </div>
                     <input
                       type="text"
                       data-tv-focusable="true"
@@ -639,7 +712,20 @@ export default function AddPlaylistModal({
             {tab === 'm3u' && (
               <div className="space-y-3">
                 <div className="space-y-1">
-                  <label className="text-[11px] font-medium text-zinc-400 uppercase tracking-wider">{t('m3u_url')}</label>
+                  <div className={`flex items-center justify-between ${isRtl ? 'flex-row-reverse' : ''}`}>
+                    <label className="text-[11px] font-medium text-zinc-400 uppercase tracking-wider">{t('m3u_url')}</label>
+                    {m3uUrl.trim() && (
+                      <button
+                        type="button"
+                        data-tv-focusable="true"
+                        onClick={() => copyFieldText(m3uUrl, 'm3u')}
+                        className="text-gold hover:underline flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded cursor-pointer"
+                      >
+                        {copiedField === 'm3u' ? <Check size={11} /> : <Copy size={11} />}
+                        <span>{copiedField === 'm3u' ? (isRtl ? 'تم النسخ!' : 'Copied!') : (isRtl ? 'نسخ الرابط' : 'Copy')}</span>
+                      </button>
+                    )}
+                  </div>
                   <textarea
                     rows={3}
                     data-tv-focusable="true"
@@ -657,7 +743,20 @@ export default function AddPlaylistModal({
             {tab === 'stalker' && (
               <div className="space-y-3">
                 <div className="space-y-1">
-                  <label className="text-[11px] font-medium text-zinc-400 uppercase tracking-wider">{t('portal_url')}</label>
+                  <div className={`flex items-center justify-between ${isRtl ? 'flex-row-reverse' : ''}`}>
+                    <label className="text-[11px] font-medium text-zinc-400 uppercase tracking-wider">{t('portal_url')}</label>
+                    {portalUrl.trim() && (
+                      <button
+                        type="button"
+                        data-tv-focusable="true"
+                        onClick={() => copyFieldText(portalUrl, 'portal')}
+                        className="text-gold hover:underline flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded cursor-pointer"
+                      >
+                        {copiedField === 'portal' ? <Check size={11} /> : <Copy size={11} />}
+                        <span>{copiedField === 'portal' ? (isRtl ? 'تم النسخ!' : 'Copied!') : (isRtl ? 'نسخ' : 'Copy')}</span>
+                      </button>
+                    )}
+                  </div>
                   <input
                     type="text"
                     data-tv-focusable="true"
@@ -669,7 +768,20 @@ export default function AddPlaylistModal({
                   />
                 </div>
                 <div className="space-y-1">
-                  <label className="text-[11px] font-medium text-zinc-400 uppercase tracking-wider">{t('mac_address')}</label>
+                  <div className={`flex items-center justify-between ${isRtl ? 'flex-row-reverse' : ''}`}>
+                    <label className="text-[11px] font-medium text-zinc-400 uppercase tracking-wider">{t('mac_address')}</label>
+                    {macAddress.trim() && (
+                      <button
+                        type="button"
+                        data-tv-focusable="true"
+                        onClick={() => copyFieldText(macAddress, 'mac')}
+                        className="text-gold hover:underline flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded cursor-pointer"
+                      >
+                        {copiedField === 'mac' ? <Check size={11} /> : <Copy size={11} />}
+                        <span>{copiedField === 'mac' ? (isRtl ? 'تم النسخ!' : 'Copied!') : (isRtl ? 'نسخ' : 'Copy')}</span>
+                      </button>
+                    )}
+                  </div>
                   <input
                     type="text"
                     data-tv-focusable="true"

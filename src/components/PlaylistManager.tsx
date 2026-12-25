@@ -69,9 +69,11 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
   // Link Inspector & View Modal state
   const [inspectPlaylist, setInspectPlaylist] = useState<Playlist | null>(null);
   const [showPassword, setShowPassword] = useState(false);
-  const [copiedLink, setCopiedLink] = useState(false);
+  const [showFormPassword, setShowFormPassword] = useState(false);
+  const [copiedField, setCopiedField] = useState<string | null>(null);
   const [uploadSuccessToast, setUploadSuccessToast] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const minimizedModalRef = useRef(false);
   const dismissedRunIdsRef = useRef<Set<string>>(new Set());
@@ -809,10 +811,36 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
     }
   };
 
-  const copyToClipboard = (text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedLink(true);
-    setTimeout(() => setCopiedLink(false), 2000);
+  const copyToClipboard = async (text: string, fieldKey = 'url') => {
+    if (!text) return;
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch {}
+    if (!copied) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '-9999px';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        ta.setSelectionRange(0, text.length);
+        copied = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {}
+    }
+    if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+    setCopiedField(fieldKey);
+    copiedTimerRef.current = setTimeout(() => {
+      setCopiedField(null);
+      copiedTimerRef.current = null;
+    }, 2000);
   };
   return (
     <div className={`h-full min-h-0 bg-transparent p-3 sm:p-4 pb-3 flex flex-col select-none overflow-hidden scrollbar-hide ${isRtl ? 'font-cairo' : ''}`}>
@@ -968,6 +996,8 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
                             e.stopPropagation();
                             inspectOpenedAtRef.current = Date.now();
                             markLongPressModalOpened(450);
+                            setShowPassword(false);
+                            setCopiedField(null);
                             setInspectPlaylist(p);
                           }}
                           className="p-2 text-zinc-300 hover:text-gold hover:bg-gold/10 rounded-xl transition-colors cursor-pointer"
@@ -1110,13 +1140,26 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
               </div>
 
               <div className="space-y-1">
-                <label className={`text-[10px] font-semibold text-zinc-400 uppercase tracking-wider block ${isRtl ? 'text-right' : 'text-left'}`}>
-                  {type === 'xtream'
-                    ? (isRtl ? 'رابط السيرفر (Server Host)' : 'Server Host')
-                    : type === 'stalker'
-                      ? t('portal_url')
-                      : (isRtl ? 'رابط M3U أو نص الملاحظات' : 'M3U Link or Text')}
-                </label>
+                <div className={`flex items-center justify-between ${isRtl ? 'flex-row-reverse' : ''}`}>
+                  <label className={`text-[10px] font-semibold text-zinc-400 uppercase tracking-wider block ${isRtl ? 'text-right' : 'text-left'}`}>
+                    {type === 'xtream'
+                      ? (isRtl ? 'رابط السيرفر (Server Host)' : 'Server Host')
+                      : type === 'stalker'
+                        ? t('portal_url')
+                        : (isRtl ? 'رابط M3U أو نص الملاحظات' : 'M3U Link or Text')}
+                  </label>
+                  {formData.url.trim() && (
+                    <button
+                      type="button"
+                      data-tv-focusable="true"
+                      onClick={() => copyToClipboard(formData.url, 'form_url')}
+                      className="text-gold hover:underline flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded cursor-pointer"
+                    >
+                      {copiedField === 'form_url' ? <Check size={11} /> : <Copy size={11} />}
+                      <span>{copiedField === 'form_url' ? (isRtl ? 'تم النسخ!' : 'Copied!') : (isRtl ? 'نسخ' : 'Copy')}</span>
+                    </button>
+                  )}
+                </div>
                 <input 
                   required
                   data-tv-focusable="true"
@@ -1137,7 +1180,20 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
               {type === 'xtream' && (
                 <div className="grid grid-cols-2 gap-2">
                   <div className="space-y-1">
-                    <label className={`text-[10px] font-semibold text-zinc-400 uppercase tracking-wider block ${isRtl ? 'text-right' : 'text-left'}`}>{t('username')}</label>
+                    <div className={`flex items-center justify-between ${isRtl ? 'flex-row-reverse' : ''}`}>
+                      <label className={`text-[10px] font-semibold text-zinc-400 uppercase tracking-wider block ${isRtl ? 'text-right' : 'text-left'}`}>{t('username')}</label>
+                      {formData.username.trim() && (
+                        <button
+                          type="button"
+                          data-tv-focusable="true"
+                          onClick={() => copyToClipboard(formData.username, 'form_username')}
+                          className="text-gold hover:underline flex items-center gap-1 text-[10px] px-1 py-0.5 rounded cursor-pointer"
+                        >
+                          {copiedField === 'form_username' ? <Check size={11} /> : <Copy size={11} />}
+                          <span>{copiedField === 'form_username' ? (isRtl ? 'تم النسخ!' : 'Copied!') : (isRtl ? 'نسخ' : 'Copy')}</span>
+                        </button>
+                      )}
+                    </div>
                     <input 
                       data-tv-focusable="true"
                       disabled={isSubmitting}
@@ -1148,9 +1204,33 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
                     />
                   </div>
                   <div className="space-y-1">
-                    <label className={`text-[10px] font-semibold text-zinc-400 uppercase tracking-wider block ${isRtl ? 'text-right' : 'text-left'}`}>{t('password')}</label>
+                    <div className={`flex items-center justify-between ${isRtl ? 'flex-row-reverse' : ''}`}>
+                      <label className={`text-[10px] font-semibold text-zinc-400 uppercase tracking-wider block ${isRtl ? 'text-right' : 'text-left'}`}>{t('password')}</label>
+                      <div className={`flex items-center gap-1 ${isRtl ? 'flex-row-reverse' : ''}`}>
+                        {formData.password && (
+                          <button
+                            type="button"
+                            data-tv-focusable="true"
+                            onClick={() => copyToClipboard(formData.password, 'form_password')}
+                            className="text-gold hover:underline flex items-center gap-1 text-[10px] px-1 py-0.5 rounded cursor-pointer"
+                          >
+                            {copiedField === 'form_password' ? <Check size={11} /> : <Copy size={11} />}
+                            <span>{copiedField === 'form_password' ? (isRtl ? 'تم النسخ!' : 'Copied!') : (isRtl ? 'نسخ' : 'Copy')}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          data-tv-focusable="true"
+                          onClick={() => setShowFormPassword(v => !v)}
+                          className="text-zinc-400 hover:text-gold p-0.5 rounded cursor-pointer"
+                          title={showFormPassword ? (isRtl ? 'إخفاء' : 'Hide') : (isRtl ? 'إظهار' : 'Show')}
+                        >
+                          {showFormPassword ? <EyeOff size={12} /> : <Eye size={12} />}
+                        </button>
+                      </div>
+                    </div>
                     <input 
-                      type="password"
+                      type={showFormPassword ? 'text' : 'password'}
                       data-tv-focusable="true"
                       disabled={isSubmitting}
                       className={`w-full bg-white/[0.05] border border-white/15 rounded-lg px-3 py-2 focus:border-gold/50 outline-none transition-colors text-xs font-sans text-white disabled:opacity-50 ${isRtl ? 'text-right' : 'text-left'}`}
@@ -1164,9 +1244,22 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
 
               {type === 'stalker' && (
                 <div className="space-y-1">
-                  <label className={`text-[10px] font-semibold text-zinc-400 uppercase tracking-wider block ${isRtl ? 'text-right' : 'text-left'}`}>
-                    {t('mac_address')}
-                  </label>
+                  <div className={`flex items-center justify-between ${isRtl ? 'flex-row-reverse' : ''}`}>
+                    <label className={`text-[10px] font-semibold text-zinc-400 uppercase tracking-wider block ${isRtl ? 'text-right' : 'text-left'}`}>
+                      {t('mac_address')}
+                    </label>
+                    {formData.macAddress.trim() && (
+                      <button
+                        type="button"
+                        data-tv-focusable="true"
+                        onClick={() => copyToClipboard(formData.macAddress, 'form_mac')}
+                        className="text-gold hover:underline flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded cursor-pointer"
+                      >
+                        {copiedField === 'form_mac' ? <Check size={11} /> : <Copy size={11} />}
+                        <span>{copiedField === 'form_mac' ? (isRtl ? 'تم النسخ!' : 'Copied!') : (isRtl ? 'نسخ' : 'Copy')}</span>
+                      </button>
+                    )}
+                  </div>
                   <input
                     required
                     data-tv-focusable="true"
@@ -1275,13 +1368,14 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
                   <div className={`flex items-center justify-between text-zinc-400 text-[11px] font-medium ${isRtl ? 'flex-row-reverse' : ''}`}>
                     <span>{isRtl ? 'رابط السيرفر أو القائمة:' : 'Server / M3U Link:'}</span>
                     <button
+                      type="button"
                       data-tv-focusable="true"
                       tabIndex={0}
-                      onClick={() => copyToClipboard(inspectPlaylist.url || '')}
+                      onClick={() => copyToClipboard(inspectPlaylist.url || '', 'url')}
                       className="text-gold hover:underline flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded cursor-pointer"
                     >
-                      <Copy size={12} />
-                      <span>{copiedLink ? (isRtl ? 'تم النسخ!' : 'Copied!') : (isRtl ? 'نسخ الرابط' : 'Copy')}</span>
+                      {copiedField === 'url' ? <Check size={12} /> : <Copy size={12} />}
+                      <span>{copiedField === 'url' ? (isRtl ? 'تم النسخ!' : 'Copied!') : (isRtl ? 'نسخ الرابط' : 'Copy')}</span>
                     </button>
                   </div>
                   <div className="p-2.5 bg-white/[0.05] rounded-lg border border-white/10 font-sans text-gold text-[11px] break-all select-all">
@@ -1292,19 +1386,45 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
                 {/* EPG URL in Inspector */}
                 {inspectPlaylist.epgUrl && (
                   <div className="space-y-1">
-                    <span className="text-zinc-400 text-[11px] font-medium block">{isRtl ? 'رابط EPG:' : 'EPG URL:'}</span>
+                    <div className={`flex items-center justify-between text-zinc-400 text-[11px] font-medium ${isRtl ? 'flex-row-reverse' : ''}`}>
+                      <span>{isRtl ? 'رابط EPG:' : 'EPG URL:'}</span>
+                      <button
+                        type="button"
+                        data-tv-focusable="true"
+                        tabIndex={0}
+                        onClick={() => copyToClipboard(inspectPlaylist.epgUrl || '', 'epg')}
+                        className="text-gold hover:underline flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded cursor-pointer"
+                      >
+                        {copiedField === 'epg' ? <Check size={12} /> : <Copy size={12} />}
+                        <span>{copiedField === 'epg' ? (isRtl ? 'تم النسخ!' : 'Copied!') : (isRtl ? 'نسخ' : 'Copy')}</span>
+                      </button>
+                    </div>
                     <div className="p-2 bg-white/[0.05] rounded-lg border border-white/10 font-sans text-gold text-[11px] select-all truncate">
                       {inspectPlaylist.epgUrl}
                     </div>
                   </div>
                 )}
 
-                {/* Xtream Credentials if applicable */}
-                {inspectPlaylist.type === 'xtream' && (
-                  <div className="grid grid-cols-2 gap-2 pt-1">
+                {/* Xtream Credentials (or extracted credentials on M3U) */}
+                {(inspectPlaylist.type === 'xtream' || Boolean(inspectPlaylist.username || inspectPlaylist.password)) && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
                     <div className="space-y-1">
-                      <span className="text-zinc-400 text-[11px] font-medium block">{isRtl ? 'اسم المستخدم:' : 'Username:'}</span>
-                      <div className="p-2 bg-white/[0.05] rounded-lg border border-white/10 font-sans text-white text-[11px] select-all">
+                      <div className={`flex items-center justify-between text-zinc-400 text-[11px] font-medium ${isRtl ? 'flex-row-reverse' : ''}`}>
+                        <span>{isRtl ? 'اسم المستخدم:' : 'Username:'}</span>
+                        {inspectPlaylist.username && (
+                          <button
+                            type="button"
+                            data-tv-focusable="true"
+                            tabIndex={0}
+                            onClick={() => copyToClipboard(inspectPlaylist.username || '', 'username')}
+                            className="text-gold hover:underline flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded cursor-pointer"
+                          >
+                            {copiedField === 'username' ? <Check size={12} /> : <Copy size={12} />}
+                            <span>{copiedField === 'username' ? (isRtl ? 'تم النسخ!' : 'Copied!') : (isRtl ? 'نسخ' : 'Copy')}</span>
+                          </button>
+                        )}
+                      </div>
+                      <div className="p-2 bg-white/[0.05] rounded-lg border border-white/10 font-sans text-white text-[11px] break-all select-all">
                         {inspectPlaylist.username || '-'}
                       </div>
                     </div>
@@ -1312,16 +1432,32 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
                     <div className="space-y-1">
                       <div className={`flex items-center justify-between text-zinc-400 text-[11px] font-medium ${isRtl ? 'flex-row-reverse' : ''}`}>
                         <span>{isRtl ? 'كلمة المرور:' : 'Password:'}</span>
-                        <button
-                          data-tv-focusable="true"
-                          tabIndex={0}
-                          onClick={() => setShowPassword(!showPassword)}
-                          className="text-zinc-400 hover:text-gold p-1 rounded cursor-pointer"
-                        >
-                          {showPassword ? <EyeOff size={13} /> : <Eye size={13} />}
-                        </button>
+                        <div className={`flex items-center gap-1.5 ${isRtl ? 'flex-row-reverse' : ''}`}>
+                          {inspectPlaylist.password && (
+                            <button
+                              type="button"
+                              data-tv-focusable="true"
+                              tabIndex={0}
+                              onClick={() => copyToClipboard(inspectPlaylist.password || '', 'password')}
+                              className="text-gold hover:underline flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded cursor-pointer"
+                            >
+                              {copiedField === 'password' ? <Check size={12} /> : <Copy size={12} />}
+                              <span>{copiedField === 'password' ? (isRtl ? 'تم النسخ!' : 'Copied!') : (isRtl ? 'نسخ كلمة المرور' : 'Copy Password')}</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            data-tv-focusable="true"
+                            tabIndex={0}
+                            onClick={() => setShowPassword(!showPassword)}
+                            className="text-zinc-400 hover:text-gold p-1 rounded cursor-pointer"
+                            title={showPassword ? (isRtl ? 'إخفاء كلمة المرور' : 'Hide password') : (isRtl ? 'إظهار كلمة المرور' : 'Show password')}
+                          >
+                            {showPassword ? <EyeOff size={13} /> : <Eye size={13} />}
+                          </button>
+                        </div>
                       </div>
-                      <div className="p-2 bg-white/[0.05] rounded-lg border border-white/10 font-sans text-white text-[11px]">
+                      <div className={`p-2 bg-white/[0.05] rounded-lg border border-white/10 font-sans text-white text-[11px] break-all ${showPassword ? 'select-all' : ''}`}>
                         {showPassword ? (inspectPlaylist.password || '-') : '••••••••'}
                       </div>
                     </div>
@@ -1331,7 +1467,19 @@ export default function PlaylistManager({ userId, settings, onUpdateSettings, on
                 {/* Stalker MAC Address */}
                 {inspectPlaylist.type === 'stalker' && inspectPlaylist.macAddress && (
                   <div className="space-y-1 pt-1">
-                    <span className="text-zinc-400 text-[11px] font-medium block">{isRtl ? 'عنوان MAC:' : 'MAC Address:'}</span>
+                    <div className={`flex items-center justify-between text-zinc-400 text-[11px] font-medium ${isRtl ? 'flex-row-reverse' : ''}`}>
+                      <span>{isRtl ? 'عنوان MAC:' : 'MAC Address:'}</span>
+                      <button
+                        type="button"
+                        data-tv-focusable="true"
+                        tabIndex={0}
+                        onClick={() => copyToClipboard(inspectPlaylist.macAddress || '', 'mac')}
+                        className="text-gold hover:underline flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded cursor-pointer"
+                      >
+                        {copiedField === 'mac' ? <Check size={12} /> : <Copy size={12} />}
+                        <span>{copiedField === 'mac' ? (isRtl ? 'تم النسخ!' : 'Copied!') : (isRtl ? 'نسخ' : 'Copy')}</span>
+                      </button>
+                    </div>
                     <div className="p-2 bg-white/[0.05] rounded-lg border border-white/10 font-sans tabular-nums text-gold text-[11px] select-all">
                       {inspectPlaylist.macAddress}
                     </div>

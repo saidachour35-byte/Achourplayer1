@@ -1261,6 +1261,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
           const snapBytesLoaded = Number(nativeSnap?.bytesLoaded || 0);
           const snapTracksDetected = Boolean(nativeSnap?.tracksDetected);
           const snapHasReachedReady = Boolean(nativeSnap?.hasReachedReady);
+          const nativeIsRecovering = Boolean(nativeSnap?.isRecovering);
           const snapLastProgressAgeMs =
             typeof nativeSnap?.lastProgressAgeMs === 'number' ? nativeSnap.lastProgressAgeMs : -1;
 
@@ -1277,23 +1278,29 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
             const httpOk = snapHttpStatus >= 200 && snapHttpStatus < 400;
             const bytesGrew = snapBytesLoaded > nativeLastBytesLoaded;
             const bufferGrew = snapBufferedMs > nativeLastBufferedMs;
-            const recentNativeProg = snapLastProgressAgeMs >= 0 && snapLastProgressAgeMs < 2500;
+            const recentNativeProg = snapLastProgressAgeMs >= 0 && snapLastProgressAgeMs < 5000;
             if (bytesGrew) nativeLastBytesLoaded = snapBytesLoaded;
             if (bufferGrew) nativeLastBufferedMs = snapBufferedMs;
-            if (httpOk || bytesGrew || bufferGrew || snapTracksDetected || recentNativeProg) {
+            if (httpOk || bytesGrew || bufferGrew || snapTracksDetected || recentNativeProg || nativeIsRecovering) {
               nativeHasNetworkOrMediaProgress = true;
               if (
                 bytesGrew ||
                 bufferGrew ||
                 snapTracksDetected ||
-                (snapLastProgressAgeMs >= 0 && snapLastProgressAgeMs < 1000)
+                (snapLastProgressAgeMs >= 0 && snapLastProgressAgeMs < 3500) ||
+                nativeIsRecovering
               ) {
                 nativeLastProgressAt = nowTs;
               }
             }
           }
 
-          if (nativePlaying && !nativeHasError && snapState !== 'ERROR' && snapMatchesActive) {
+          if (
+            snapMatchesActive &&
+            !nativeHasError &&
+            snapState !== 'ERROR' &&
+            (nativePlaying || (snapState === 'READY' && snapHasReachedReady))
+          ) {
             failedPlaybackKeyRef.current = '';
             setPlaybackFailed(prev => (prev ? false : prev));
           }
@@ -1303,18 +1310,16 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
           } else if (
             isLive &&
             !nativeRealPlaybackStarted &&
+            !nativeIsRecovering &&
             !waitingForPromptRef.current &&
             shouldAutoPlayRef.current
           ) {
             const elapsedMs = nowTs - nativeEffectStartedAt;
             const idleMs = nowTs - nativeLastProgressAt;
-            if (!nativeHasNetworkOrMediaProgress && elapsedMs >= 8000) {
-              triggerNativePlaybackFailure('NATIVE_STARTUP_NO_PROGRESS', nativeSnap);
-            } else if (
-              nativeHasNetworkOrMediaProgress &&
-              ((idleMs >= 7500 && elapsedMs >= 9500) || elapsedMs >= 16000)
-            ) {
-              triggerNativePlaybackFailure('NATIVE_STARTUP_PROGRESS_STALLED', nativeSnap);
+            // Let Native's own liveStartupWatchdog handle all normal startup/recovery (up to ~28s);
+            // React only intervenes as a last-resort guard if Native stops updating altogether.
+            if (elapsedMs >= 40000 && idleMs >= 15000) {
+              triggerNativePlaybackFailure('NATIVE_UNRESPONSIVE_GUARD', nativeSnap);
             }
           }
 

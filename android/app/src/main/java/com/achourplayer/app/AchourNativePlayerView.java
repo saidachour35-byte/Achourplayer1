@@ -33,7 +33,10 @@ import androidx.media3.common.Tracks;
 import androidx.media3.common.VideoSize;
 import androidx.media3.common.util.ParsableByteArray;
 import androidx.media3.common.util.Util;
+import androidx.media3.datasource.DataSource;
+import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.HttpDataSource;
+import androidx.media3.datasource.TransferListener;
 import androidx.media3.datasource.okhttp.OkHttpDataSource;
 import androidx.media3.exoplayer.DecoderReuseEvaluation;
 import androidx.media3.exoplayer.DefaultLoadControl;
@@ -116,11 +119,12 @@ public class AchourNativePlayerView extends FrameLayout {
     private static final int MAX_DIAG_EVENTS = 60;
     private static final int TS_SEARCH_BYTES = 1024 * 188;
     private static final int LIVE_TS_SEARCH_BYTES = 256 * 188;
-    private static final long LIVE_STARTUP_STAGE1_MS = 3500L;
-    private static final long LIVE_STARTUP_STAGE2_MS = 3500L;
-    private static final long LIVE_STARTUP_PROGRESS_EXTEND_MS = 2500L;
-    private static final long LIVE_STARTUP_MAX_CEILING_MS = 14000L;
+    private static final long LIVE_STARTUP_STAGE1_MS = 6500L;
+    private static final long LIVE_STARTUP_STAGE2_MS = 6500L;
+    private static final long LIVE_STARTUP_PROGRESS_EXTEND_MS = 3000L;
+    private static final long LIVE_STARTUP_MAX_CEILING_MS = 28000L;
     private static final int MAX_STARTUP_AUTO_RECOVERIES = 2;
+    private static final long[] BACKGROUND_RETRY_DELAYS_MS = {4000L, 8000L, 15000L, 25000L};
 
     private static final class TrackedCall {
         final int generation;
@@ -225,9 +229,15 @@ public class AchourNativePlayerView extends FrameLayout {
     private volatile long readyEpochMs = 0L;
     private volatile long startupAttemptStartedAtMs = 0L;
     private volatile long lastStartupProgressAtMs = 0L;
+    private volatile long lastStartupByteAtMs = 0L;
     private volatile long startupBytesLoaded = 0L;
     private volatile boolean startupTracksDetected = false;
     private volatile long cachedTotalBufferedMs = 0L;
+    private volatile boolean pausedByUser = false;
+    private volatile boolean isStartupRecovering = false;
+    private volatile boolean backgroundAutoRetryActive = false;
+    private volatile int autoRetryAttemptCount = 0;
+    private int autoRetryGeneration = -1;
     private long liveBufferingStartedAtMs = 0L;
     private long lastBandwidthEstimateBps = -1L;
     private final Deque<String> liveDiagEvents = new ArrayDeque<>(MAX_DIAG_EVENTS);
@@ -325,7 +335,10 @@ public class AchourNativePlayerView extends FrameLayout {
                     || startupBytesLoaded > 0L
                     || startupTracksDetected
                     || streamProbeTracker.http2xxCount > 0;
-            long refProgressMs = Math.max(lastStartupProgressAtMs, streamProbeTracker.lastHttp2xxAtMs);
+            long refProgressMs = Math.max(
+                    Math.max(lastStartupProgressAtMs, lastStartupByteAtMs),
+                    streamProbeTracker.lastHttp2xxAtMs
+            );
             long sinceProgressMs = refProgressMs > 0L
                     ? Math.max(0L, now - refProgressMs)
                     : (startupAttemptStartedAtMs > 0L ? Math.max(0L, now - startupAttemptStartedAtMs) : 0L);
@@ -339,32 +352,34 @@ public class AchourNativePlayerView extends FrameLayout {
                             + " activeKind=" + activeStreamKind
                             + " probedKind=" + probedKind
                             + " recovery=" + startupRecoveryCount
+                            + " bgRetry=" + autoRetryAttemptCount
                             + " http=" + streamProbeTracker.lastHttpStatus
                             + " bytes=" + startupBytesLoaded
                             + " bufMs=" + cachedTotalBufferedMs
                             + " tracks=" + startupTracksDetected
+                            + " sinceProgMs=" + sinceProgressMs
                             + " elapsedMs=" + totalElapsedMs
                             + " ct=" + streamProbeTracker.lastContentType,
                     true
             );
 
-            // 1. Slow working channel protection: if HTTP/data/buffer/tracks arrived recently, let it prepare without restarting
-            if (hasAnyProgress && sinceProgressMs < 4000L && totalElapsedMs < LIVE_STARTUP_MAX_CEILING_MS) {
+            // 1. Slow working channel protection: if HTTP/bytes/buffer/tracks arrived recently, let it prepare without restarting
+            if (hasAnyProgress && sinceProgressMs < 6000L && totalElapsedMs < LIVE_STARTUP_MAX_CEILING_MS) {
                 mainHandler.postDelayed(this, LIVE_STARTUP_PROGRESS_EXTEND_MS);
                 return;
             }
 
-            // 2. If progress was once seen but has now stalled or hit max ceiling without READY/playing
+            // 2. If progress was once seen but has now genuinely stalled or hit slow-stream ceiling without READY/playing
             if (hasAnyProgress && (totalElapsedMs >= LIVE_STARTUP_MAX_CEILING_MS
-                    || (sinceProgressMs >= 5000L && startupRecoveryCount >= 1))) {
+                    || (sinceProgressMs >= 7000L && startupRecoveryCount >= 1))) {
                 declareTerminalPlaybackFailure("STARTUP_PROGRESS_STALLED");
                 return;
             }
 
-            // 3. No progress at all: if we already did 1 quick fallback/reconnect, declare failure (~7s total)
+            // 3. No progress at all: check terminal HTTP first, or fail cleanly after recovery attempt
             if (!hasAnyProgress) {
                 int observedHttp = cachedLastHttpStatus > 0 ? cachedLastHttpStatus : streamProbeTracker.lastHttpStatus;
-                if (isTerminalStartupHttpStatus(observedHttp) && triedFallbackFormat) {
+                if (isTerminalStartupHttpStatus(observedHttp) && (triedFallbackFormat || observedHttp != 404)) {
                     declareTerminalPlaybackFailure("STARTUP_HTTP_" + observedHttp);
                     return;
                 }
@@ -398,7 +413,6 @@ public class AchourNativePlayerView extends FrameLayout {
             if (startupRecoveryCount == 0) {
                 startupRecoveryCount++;
                 if (!triedFallbackFormat
-                        && AchourStreamUtils.KIND_HLS.equals(activeStreamKind)
                         && (streamProbeTracker.lastHttpStatus == 0 || streamProbeTracker.lastHttpStatus >= 400)) {
                     String altUrl = AchourStreamUtils.buildAlternateStreamUrl(currentUrl);
                     if (altUrl != null) {
@@ -453,6 +467,55 @@ public class AchourNativePlayerView extends FrameLayout {
                 || status == 451;
     }
 
+    private final Runnable liveAutoRetryRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!currentIsLive || isMultiSlot || pausedByUser || hasReachedReadyForCurrentMedia) {
+                return;
+            }
+            if (autoRetryGeneration != playbackGeneration) {
+                return;
+            }
+            String retryTarget = (originalRequestedUrl != null && !originalRequestedUrl.isEmpty())
+                    ? originalRequestedUrl
+                    : currentUrl;
+            if (retryTarget == null || retryTarget.isEmpty()) {
+                return;
+            }
+            autoRetryAttemptCount++;
+            startupRecoveryCount = 0;
+            triedContainerSwitch = false;
+            triedFallbackFormat = false;
+            forcedStreamKind = AchourStreamUtils.KIND_AUTO;
+            recordDiag(
+                    "BG_RETRY_EXEC",
+                    "attempt=" + autoRetryAttemptCount + " target=" + AchourStreamUtils.redactUrlForLog(retryTarget),
+                    true
+            );
+            setMediaInternal(retryTarget, currentOptionsJson, true);
+        }
+    };
+
+    private void scheduleBackgroundAutoRetryIfNeeded() {
+        if (!currentIsLive || isMultiSlot || pausedByUser || hasReachedReadyForCurrentMedia) {
+            return;
+        }
+        if (currentUrl == null || currentUrl.isEmpty()) {
+            return;
+        }
+        int idx = Math.min(autoRetryAttemptCount, BACKGROUND_RETRY_DELAYS_MS.length - 1);
+        long delayMs = BACKGROUND_RETRY_DELAYS_MS[idx];
+        backgroundAutoRetryActive = true;
+        autoRetryGeneration = playbackGeneration;
+        mainHandler.removeCallbacks(liveAutoRetryRunnable);
+        recordDiag(
+                "BG_RETRY_SCHEDULED",
+                "attempt=" + (autoRetryAttemptCount + 1) + " delayMs=" + delayMs + " gen=" + playbackGeneration,
+                true
+        );
+        mainHandler.postDelayed(liveAutoRetryRunnable, delayMs);
+    }
+
     private void declareTerminalPlaybackFailure(String reason) {
         recordDiag("TERMINAL_FAILURE", reason != null ? reason : "UNKNOWN", true);
         mainHandler.removeCallbacks(retryRunnable);
@@ -460,11 +523,14 @@ public class AchourNativePlayerView extends FrameLayout {
         mainHandler.removeCallbacks(silentAudioCheckRunnable);
         mainHandler.removeCallbacks(pendingFreezeCompatSwitchRunnable);
         mainHandler.removeCallbacks(pendingFreezeReprepareRunnable);
+        mainHandler.removeCallbacks(liveAutoRetryRunnable);
         stopLiveDiagTicker();
         stopPositionTicker();
         stopLiveVideoFreezeWatchdog();
         videoFreezeRecoveryInProgress = false;
         audioRecoveryScheduled = false;
+        isStartupRecovering = false;
+        hasReachedReadyForCurrentMedia = false;
         cachedPlaybackState = "ERROR";
         cachedHasError = true;
         cachedIsPlaying = false;
@@ -480,6 +546,7 @@ public class AchourNativePlayerView extends FrameLayout {
             } catch (Exception ignored) {
             }
         }
+        scheduleBackgroundAutoRetryIfNeeded();
     }
 
     private final Runnable retryRunnable = new Runnable() {
@@ -1553,9 +1620,48 @@ public class AchourNativePlayerView extends FrameLayout {
             }
         };
 
+        TransferListener startupAwareTransferListener = new TransferListener() {
+            @Override
+            public void onTransferInitializing(DataSource source, DataSpec dataSpec, boolean isNetwork) {
+                if (sharedBandwidthMeter != null) {
+                    sharedBandwidthMeter.onTransferInitializing(source, dataSpec, isNetwork);
+                }
+            }
+
+            @Override
+            public void onTransferStart(DataSource source, DataSpec dataSpec, boolean isNetwork) {
+                if (sharedBandwidthMeter != null) {
+                    sharedBandwidthMeter.onTransferStart(source, dataSpec, isNetwork);
+                }
+                if (currentIsLive && !isMultiSlot && isNetwork) {
+                    lastStartupProgressAtMs = System.currentTimeMillis();
+                }
+            }
+
+            @Override
+            public void onBytesTransferred(DataSource source, DataSpec dataSpec, boolean isNetwork, int bytesTransferred) {
+                if (sharedBandwidthMeter != null) {
+                    sharedBandwidthMeter.onBytesTransferred(source, dataSpec, isNetwork, bytesTransferred);
+                }
+                if (currentIsLive && !isMultiSlot && isNetwork && bytesTransferred > 0) {
+                    startupBytesLoaded += bytesTransferred;
+                    long nowMs = System.currentTimeMillis();
+                    lastStartupByteAtMs = nowMs;
+                    lastStartupProgressAtMs = nowMs;
+                }
+            }
+
+            @Override
+            public void onTransferEnd(DataSource source, DataSpec dataSpec, boolean isNetwork) {
+                if (sharedBandwidthMeter != null) {
+                    sharedBandwidthMeter.onTransferEnd(source, dataSpec, isNetwork);
+                }
+            }
+        };
+
         persistentHttpFactory = new OkHttpDataSource.Factory(trackedCallFactory)
                 .setUserAgent("VLC/3.0.18 LibVLC/3.0.18")
-                .setTransferListener(sharedBandwidthMeter);
+                .setTransferListener(startupAwareTransferListener);
 
         // On Fire TV / API <= 25, use 0 flags to avoid MediaTek hardware decoder NAL parsing artifacts.
         // On standard devices (phones/tablets), use FLAG_ALLOW_NON_IDR_KEYFRAMES for fast Open-GOP zapping.
@@ -1596,7 +1702,7 @@ public class AchourNativePlayerView extends FrameLayout {
                 new DefaultLoadErrorHandlingPolicy(isMultiSlot ? 3 : 4) {
                     @Override
                     public long getRetryDelayMsFor(LoadErrorHandlingPolicy.LoadErrorInfo loadErrorInfo) {
-                        if (!isMultiSlot && !hasReachedReadyForCurrentMedia) {
+                        if (currentIsLive && !isMultiSlot && !hasReachedReadyForCurrentMedia) {
                             IOException ex = loadErrorInfo.exception;
                             if (ex instanceof HttpDataSource.InvalidResponseCodeException) {
                                 int code = ((HttpDataSource.InvalidResponseCodeException) ex).responseCode;
@@ -1614,7 +1720,7 @@ public class AchourNativePlayerView extends FrameLayout {
 
                     @Override
                     public int getMinimumLoadableRetryCount(int dataType) {
-                        if (!isMultiSlot && !hasReachedReadyForCurrentMedia) {
+                        if (currentIsLive && !isMultiSlot && !hasReachedReadyForCurrentMedia) {
                             return 1;
                         }
                         return super.getMinimumLoadableRetryCount(dataType);
@@ -2353,6 +2459,14 @@ public class AchourNativePlayerView extends FrameLayout {
                     }
                 }
 
+                // For explicit HTTP auth/policy errors (401/403/410/451) before READY, declare terminal failure immediately
+                if (!hasReachedReadyForCurrentMedia
+                        && isTerminalStartupHttpStatus(cachedLastHttpStatus)
+                        && cachedLastHttpStatus != 404) {
+                    declareTerminalPlaybackFailure("STARTUP_HTTP_" + cachedLastHttpStatus);
+                    return;
+                }
+
                 // 3. Alternate .ts <-> .m3u8 URL fallback for live streams
                 if (currentIsLive && !triedFallbackFormat && currentUrl != null) {
                     String altUrl = AchourStreamUtils.buildAlternateStreamUrl(currentUrl);
@@ -2385,7 +2499,7 @@ public class AchourNativePlayerView extends FrameLayout {
 
             @Override
             public void onPlaybackStateChanged(int playbackState) {
-                if (playbackState == Player.STATE_IDLE && cachedHasError) {
+                if ((playbackState == Player.STATE_IDLE || backgroundAutoRetryActive) && cachedHasError && playbackState != Player.STATE_READY) {
                     cachedPlaybackState = "ERROR";
                     cachedIsPlaying = false;
                 } else {
@@ -2394,6 +2508,11 @@ public class AchourNativePlayerView extends FrameLayout {
 
                 if (playbackState == Player.STATE_READY) {
                     hasReachedReadyForCurrentMedia = true;
+                    isStartupRecovering = false;
+                    backgroundAutoRetryActive = false;
+                    autoRetryAttemptCount = 0;
+                    autoRetryGeneration = -1;
+                    mainHandler.removeCallbacks(liveAutoRetryRunnable);
                     if (readyEpochMs == 0L) {
                         readyEpochMs = System.currentTimeMillis();
                     }
@@ -2405,6 +2524,7 @@ public class AchourNativePlayerView extends FrameLayout {
                     mainHandler.removeCallbacks(liveStartupWatchdog);
                     cachedIsEnded = false;
                     cachedHasError = false;
+                    cachedPlaybackState = "READY";
                     retryCount = 0;
                     watchdogFreezeTicks = 0;
 
@@ -2425,6 +2545,7 @@ public class AchourNativePlayerView extends FrameLayout {
                     if (currentIsLive && !isMultiSlot && !hasReachedReadyForCurrentMedia) {
                         cachedPlaybackState = "ERROR";
                         cachedHasError = true;
+                        scheduleBackgroundAutoRetryIfNeeded();
                     }
                 }
             }
@@ -2433,6 +2554,13 @@ public class AchourNativePlayerView extends FrameLayout {
             public void onIsPlayingChanged(boolean isPlaying) {
                 if (isPlaying) {
                     hasReachedReadyForCurrentMedia = true;
+                    isStartupRecovering = false;
+                    backgroundAutoRetryActive = false;
+                    autoRetryAttemptCount = 0;
+                    autoRetryGeneration = -1;
+                    mainHandler.removeCallbacks(liveAutoRetryRunnable);
+                    cachedHasError = false;
+                    cachedPlaybackState = "READY";
                     if (readyEpochMs == 0L) {
                         readyEpochMs = System.currentTimeMillis();
                     }
@@ -2669,6 +2797,12 @@ public class AchourNativePlayerView extends FrameLayout {
 
     public void setMedia(String url, String optionsJson) {
         currentRequestId = extractRequestIdFromOptions(optionsJson);
+        pausedByUser = false;
+        isStartupRecovering = false;
+        backgroundAutoRetryActive = false;
+        autoRetryAttemptCount = 0;
+        autoRetryGeneration = -1;
+        mainHandler.removeCallbacks(liveAutoRetryRunnable);
         if (url == null || url.trim().isEmpty()) {
             originalRequestedUrl = "";
             currentUrl = "";
@@ -2724,8 +2858,22 @@ public class AchourNativePlayerView extends FrameLayout {
         playbackGeneration++;
         if (!isFallbackAttempt) {
             currentRequestId = extractRequestIdFromOptions(optionsJson);
+            pausedByUser = false;
+            isStartupRecovering = false;
+            backgroundAutoRetryActive = false;
+            autoRetryAttemptCount = 0;
+            autoRetryGeneration = -1;
+            mainHandler.removeCallbacks(liveAutoRetryRunnable);
             startupAttemptStartedAtMs = System.currentTimeMillis();
             lastStartupProgressAtMs = 0L;
+            lastStartupByteAtMs = 0L;
+        } else {
+            isStartupRecovering = true;
+            if (backgroundAutoRetryActive) {
+                startupAttemptStartedAtMs = System.currentTimeMillis();
+                lastStartupProgressAtMs = 0L;
+                lastStartupByteAtMs = 0L;
+            }
         }
         channelSwitchStartMs = System.currentTimeMillis();
         audioFirstStartMs = 0L;
@@ -2747,6 +2895,9 @@ public class AchourNativePlayerView extends FrameLayout {
         mainHandler.removeCallbacks(silentAudioCheckRunnable);
         mainHandler.removeCallbacks(pendingFreezeCompatSwitchRunnable);
         mainHandler.removeCallbacks(pendingFreezeReprepareRunnable);
+        if (!backgroundAutoRetryActive) {
+            mainHandler.removeCallbacks(liveAutoRetryRunnable);
+        }
         stopLiveDiagTicker();
         stopLiveVideoFreezeWatchdog();
         if (!isMultiSlot) {
@@ -2806,8 +2957,13 @@ public class AchourNativePlayerView extends FrameLayout {
         cachedDurationMs = 0L;
         cachedIsPlaying = false;
         cachedIsEnded = false;
-        cachedHasError = false;
-        cachedPlaybackState = "IDLE";
+        if (!backgroundAutoRetryActive) {
+            cachedHasError = false;
+            cachedPlaybackState = "IDLE";
+        } else {
+            cachedHasError = true;
+            cachedPlaybackState = "ERROR";
+        }
         cachedVideoResolution = "";
         cachedAudioTracksJson = "[]";
         cachedSubtitleTracksJson = "[]";
@@ -3081,8 +3237,8 @@ public class AchourNativePlayerView extends FrameLayout {
                 }
             }
             cancelStaleHttpCallsBefore(playbackGeneration);
-            if (isFallbackAttempt || (hadPreviousMedia && !previousWasReady)) {
-                // Previous attempt may still hold a half-open IPTV connection; evict idle sockets cleanly
+            if (isFallbackAttempt || hadPreviousMedia) {
+                // Evict stale/idle keep-alive sockets on channel switches so max_connections=1 IPTV servers accept the new stream cleanly
                 evictSinglePlayerIdleConnections();
             }
         }
@@ -3218,6 +3374,7 @@ public class AchourNativePlayerView extends FrameLayout {
     }
 
     public void play() {
+        pausedByUser = false;
         if (player != null) {
             player.play();
             cachedIsPlaying = player.isPlaying();
@@ -3226,6 +3383,10 @@ public class AchourNativePlayerView extends FrameLayout {
     }
 
     public void pause() {
+        pausedByUser = true;
+        backgroundAutoRetryActive = false;
+        autoRetryGeneration = -1;
+        mainHandler.removeCallbacks(liveAutoRetryRunnable);
         if (player != null) {
             player.pause();
             cachedIsPlaying = false;
@@ -3678,10 +3839,15 @@ public class AchourNativePlayerView extends FrameLayout {
             obj.put("requestId", currentRequestId != null ? currentRequestId : "");
             obj.put("playbackGeneration", playbackGeneration);
             obj.put("hasReachedReady", hasReachedReadyForCurrentMedia);
+            obj.put("isRecovering", isStartupRecovering || backgroundAutoRetryActive);
+            obj.put("autoRetryAttempt", autoRetryAttemptCount);
             obj.put("bufferedMs", cachedTotalBufferedMs);
             obj.put("bytesLoaded", startupBytesLoaded);
             obj.put("tracksDetected", startupTracksDetected);
-            long refProg = Math.max(lastStartupProgressAtMs, streamProbeTracker.lastHttp2xxAtMs);
+            long refProg = Math.max(
+                    Math.max(lastStartupProgressAtMs, lastStartupByteAtMs),
+                    streamProbeTracker.lastHttp2xxAtMs
+            );
             obj.put("lastProgressAgeMs", refProg > 0L ? Math.max(0L, System.currentTimeMillis() - refProg) : -1L);
             return obj.toString();
         } catch (Exception ignored) {
@@ -3696,6 +3862,7 @@ public class AchourNativePlayerView extends FrameLayout {
         mainHandler.removeCallbacks(silentAudioCheckRunnable);
         mainHandler.removeCallbacks(pendingFreezeCompatSwitchRunnable);
         mainHandler.removeCallbacks(pendingFreezeReprepareRunnable);
+        mainHandler.removeCallbacks(liveAutoRetryRunnable);
         stopPositionTicker();
         stopLiveDiagTicker();
         stopMultiSlotWatchdog();
@@ -3713,9 +3880,15 @@ public class AchourNativePlayerView extends FrameLayout {
         readyEpochMs = 0L;
         startupAttemptStartedAtMs = 0L;
         lastStartupProgressAtMs = 0L;
+        lastStartupByteAtMs = 0L;
         startupBytesLoaded = 0L;
         startupTracksDetected = false;
         cachedTotalBufferedMs = 0L;
+        pausedByUser = false;
+        isStartupRecovering = false;
+        backgroundAutoRetryActive = false;
+        autoRetryAttemptCount = 0;
+        autoRetryGeneration = -1;
         watchdogTargetGeneration = -1;
         videoFallbackStage = AchourRenderersFactory.VIDEO_STAGE_HARDWARE_FIRST;
         audioFallbackStage = AchourRenderersFactory.AUDIO_STAGE_AUTO;
@@ -3787,11 +3960,17 @@ public class AchourNativePlayerView extends FrameLayout {
 
     public void release() {
         playbackGeneration++;
+        pausedByUser = false;
+        isStartupRecovering = false;
+        backgroundAutoRetryActive = false;
+        autoRetryAttemptCount = 0;
+        autoRetryGeneration = -1;
         mainHandler.removeCallbacks(retryRunnable);
         mainHandler.removeCallbacks(liveStartupWatchdog);
         mainHandler.removeCallbacks(silentAudioCheckRunnable);
         mainHandler.removeCallbacks(pendingFreezeCompatSwitchRunnable);
         mainHandler.removeCallbacks(pendingFreezeReprepareRunnable);
+        mainHandler.removeCallbacks(liveAutoRetryRunnable);
         stopPositionTicker();
         stopLiveDiagTicker();
         stopMultiSlotWatchdog();
