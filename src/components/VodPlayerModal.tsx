@@ -1158,7 +1158,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
             }
           }
 
-          if (nativePlaying) {
+          if (nativePlaying && !nativeHasError && snapState !== 'ERROR') {
             failedPlaybackKeyRef.current = '';
             setPlaybackFailed(prev => (prev ? false : prev));
           }
@@ -1170,7 +1170,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
             (snapUrl === activeStreamUrl.trim() ||
               (Boolean(rawActiveStreamUrl) && snapUrl === rawActiveStreamUrl.trim()));
 
-          if (nativeHasError && snapState === 'ERROR' && !nativePlaying && snapMatchesActive && failedPlaybackKeyRef.current !== playbackKey) {
+          if (nativeHasError && (snapState === 'ERROR' || snapState === 'IDLE') && !nativePlaying && snapMatchesActive && failedPlaybackKeyRef.current !== playbackKey) {
             failedPlaybackKeyRef.current = playbackKey;
             setPlaybackFailed(true);
             console.error('[AchourNativePlaybackFailed]', {
@@ -1182,7 +1182,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
             onPlaybackFailedRef.current?.(activeVodRef.current);
           }
 
-          if (nativePlaying && startedPlaybackKeyRef.current !== playbackKey) {
+          if (nativePlaying && !nativeHasError && snapState === 'READY' && startedPlaybackKeyRef.current !== playbackKey) {
             startedPlaybackKeyRef.current = playbackKey;
             onPlaybackStartedRef.current?.(activeVodRef.current);
           }

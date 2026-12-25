@@ -322,6 +322,11 @@ public class AchourNativePlayerView extends FrameLayout {
                     true
             );
 
+            if (startupRecoveryCount >= MAX_STARTUP_AUTO_RECOVERIES) {
+                declareTerminalPlaybackFailure("STARTUP_WATCHDOG_EXHAUSTED");
+                return;
+            }
+
             if (!triedContainerSwitch
                     && (AchourStreamUtils.KIND_HLS.equals(probedKind)
                     || AchourStreamUtils.KIND_PROGRESSIVE.equals(probedKind))
@@ -361,9 +366,6 @@ public class AchourNativePlayerView extends FrameLayout {
                 return;
             }
 
-            if (startupRecoveryCount >= MAX_STARTUP_AUTO_RECOVERIES) {
-                return;
-            }
             startupRecoveryCount++;
 
             if (!compatTsMode
@@ -399,6 +401,35 @@ public class AchourNativePlayerView extends FrameLayout {
             setMediaInternal(currentUrl, currentOptionsJson, true);
         }
     };
+
+    private void declareTerminalPlaybackFailure(String reason) {
+        recordDiag("TERMINAL_FAILURE", reason != null ? reason : "UNKNOWN", true);
+        mainHandler.removeCallbacks(retryRunnable);
+        mainHandler.removeCallbacks(liveStartupWatchdog);
+        mainHandler.removeCallbacks(silentAudioCheckRunnable);
+        mainHandler.removeCallbacks(pendingFreezeCompatSwitchRunnable);
+        mainHandler.removeCallbacks(pendingFreezeReprepareRunnable);
+        stopLiveDiagTicker();
+        stopPositionTicker();
+        stopLiveVideoFreezeWatchdog();
+        videoFreezeRecoveryInProgress = false;
+        audioRecoveryScheduled = false;
+        cachedPlaybackState = "ERROR";
+        cachedHasError = true;
+        cachedIsPlaying = false;
+        if (!isMultiSlot) {
+            cancelStaleHttpCallsBefore(playbackGeneration + 1);
+        }
+        if (player != null) {
+            try {
+                player.setPlayWhenReady(false);
+                if (player.getPlaybackState() != Player.STATE_IDLE) {
+                    player.stop();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
 
     private final Runnable retryRunnable = new Runnable() {
         @Override
@@ -914,10 +945,7 @@ public class AchourNativePlayerView extends FrameLayout {
                     return;
                 }
                 if (isVideoCodecFailure) {
-                    cachedPlaybackState = "ERROR";
-                    cachedHasError = true;
-                    cachedIsPlaying = false;
-                    videoFreezeRecoveryInProgress = false;
+                    declareTerminalPlaybackFailure("HEVC_VIDEO_CODEC_FAILURE");
                     return;
                 }
             }
@@ -926,7 +954,12 @@ public class AchourNativePlayerView extends FrameLayout {
             mainHandler.removeCallbacks(pendingFreezeReprepareRunnable);
             mainHandler.postDelayed(pendingFreezeReprepareRunnable, 250L);
         } else {
-            videoFreezeRecoveryInProgress = false;
+            boolean isVideoCodecFailure = reason != null && reason.startsWith("VIDEO_CODEC_ERROR");
+            if (isVideoCodecFailure || totalRenderedVideoFrames == 0L) {
+                declareTerminalPlaybackFailure("VIDEO_FREEZE_EXHAUSTED: " + reason);
+            } else {
+                videoFreezeRecoveryInProgress = false;
+            }
         }
     }
 
@@ -2257,7 +2290,12 @@ public class AchourNativePlayerView extends FrameLayout {
 
             @Override
             public void onPlaybackStateChanged(int playbackState) {
-                cachedPlaybackState = stateToName(playbackState);
+                if (playbackState == Player.STATE_IDLE && cachedHasError) {
+                    cachedPlaybackState = "ERROR";
+                    cachedIsPlaying = false;
+                } else {
+                    cachedPlaybackState = stateToName(playbackState);
+                }
 
                 if (playbackState == Player.STATE_READY) {
                     hasReachedReadyForCurrentMedia = true;
@@ -2288,6 +2326,11 @@ public class AchourNativePlayerView extends FrameLayout {
 
                     stopPositionTicker();
                     refreshPositionSnapshot();
+
+                    if (currentIsLive && !isMultiSlot && !hasReachedReadyForCurrentMedia) {
+                        cachedPlaybackState = "ERROR";
+                        cachedHasError = true;
+                    }
                 }
             }
 
@@ -2621,6 +2664,7 @@ public class AchourNativePlayerView extends FrameLayout {
         liveBufferingStartedAtMs = 0L;
         cachedPositionMs = 0L;
         cachedDurationMs = 0L;
+        cachedIsPlaying = false;
         cachedIsEnded = false;
         cachedHasError = false;
         cachedPlaybackState = "IDLE";
@@ -2970,8 +3014,6 @@ public class AchourNativePlayerView extends FrameLayout {
         player.setVolume(effectiveVolume);
         player.setPlayWhenReady(autoPlay);
         player.prepare();
-
-        cachedIsPlaying = autoPlay;
     }
 
     public void setResizeMode(String mode) {
@@ -3028,7 +3070,7 @@ public class AchourNativePlayerView extends FrameLayout {
     public void play() {
         if (player != null) {
             player.play();
-            cachedIsPlaying = true;
+            cachedIsPlaying = player.isPlaying();
             startPositionTicker();
         }
     }
