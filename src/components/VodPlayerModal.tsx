@@ -1158,17 +1158,17 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
             }
           }
 
-          if (nativePlaying && !nativeHasError && snapState !== 'ERROR') {
-            failedPlaybackKeyRef.current = '';
-            setPlaybackFailed(prev => (prev ? false : prev));
-          }
-
           const snapUrl = typeof nativeSnap?.url === 'string' ? nativeSnap.url.trim() : '';
           const snapState = typeof nativeSnap?.playbackState === 'string' ? nativeSnap.playbackState.toUpperCase() : '';
           const snapMatchesActive =
             Boolean(snapUrl) &&
             (snapUrl === activeStreamUrl.trim() ||
               (Boolean(rawActiveStreamUrl) && snapUrl === rawActiveStreamUrl.trim()));
+
+          if (nativePlaying && !nativeHasError && snapState !== 'ERROR') {
+            failedPlaybackKeyRef.current = '';
+            setPlaybackFailed(prev => (prev ? false : prev));
+          }
 
           if (nativeHasError && (snapState === 'ERROR' || snapState === 'IDLE') && !nativePlaying && snapMatchesActive && failedPlaybackKeyRef.current !== playbackKey) {
             failedPlaybackKeyRef.current = playbackKey;
