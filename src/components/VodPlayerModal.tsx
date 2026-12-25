@@ -159,6 +159,30 @@ const extractAudioTracksFromManifest = (manifestText: string): AudioTrackOption[
   return tracks;
 };
 
+const canonicalizeStreamMatchUrl = (raw?: string): string => {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) return '';
+  try {
+    const u = new URL(trimmed);
+    let path = u.pathname || '';
+    if (path.length > 1) path = path.replace(/\/+$/, '');
+    return `${u.protocol.toLowerCase()}//${u.host.toLowerCase()}${path}${u.search}`;
+  } catch {
+    return trimmed.replace(/\/+$/, '');
+  }
+};
+
+const stripLiveExtensionForMatch = (url: string): string => {
+  if (!url) return '';
+  const qIdx = url.indexOf('?');
+  const base = qIdx >= 0 ? url.slice(0, qIdx) : url;
+  const query = qIdx >= 0 ? url.slice(qIdx) : '';
+  if (/\.(m3u8|ts)$/i.test(base)) {
+    return base.replace(/\.(m3u8|ts)$/i, '') + query;
+  }
+  return url;
+};
+
 export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
   item,
   media,
@@ -912,11 +936,12 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
     const isNative = isNativeApp() && !!native;
 
     const resolveFailed = Boolean((activeVodRef.current as any)?.streamResolveFailed);
-    if (!activeStreamUrl || isStalkerPlayableRef(rawActiveStreamUrl) || activeStreamUrl.startsWith('stalker://')) {
+    const isStalkerPending = isStalkerPlayableRef(rawActiveStreamUrl) || activeStreamUrl.startsWith('stalker://');
+    if (!activeStreamUrl || isStalkerPending) {
       if (!isNative) {
         resetActiveWebVideo();
       }
-      if (resolveFailed) {
+      if (resolveFailed || (!isStalkerPending && !activeStreamUrl)) {
         setPlaybackFailed(true);
         onPlaybackFailedRef.current?.(activeVodRef.current);
       } else {
@@ -1087,6 +1112,8 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
           setIsPlaying(!shouldHoldForPrompt);
         } catch (e) {
           console.warn('AchourNative showPlayer failed:', e);
+          setPlaybackFailed(true);
+          onPlaybackFailedRef.current?.(activeVodRef.current);
         }
       }
 
@@ -1118,6 +1145,40 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
         } catch {}
       };
       syncNativeResolution();
+      const nativeEffectStartedAt = Date.now();
+      let nativeRealPlaybackStarted = false;
+      const activeCandidateUrls = Array.from(
+        new Set(
+          [activeStreamUrl, rawActiveStreamUrl, playUrl]
+            .map((u) => (typeof u === 'string' ? u.trim() : ''))
+            .filter(Boolean)
+        )
+      );
+      const activeCanonicalUrls = new Set(
+        activeCandidateUrls.map(canonicalizeStreamMatchUrl).filter(Boolean)
+      );
+      const activeStemUrls = new Set(
+        activeCandidateUrls
+          .map((u) => stripLiveExtensionForMatch(canonicalizeStreamMatchUrl(u)))
+          .filter(Boolean)
+      );
+
+      const triggerNativePlaybackFailure = (reason: string, snapshotObj: any) => {
+        if (!isCurrentPlayback()) return;
+        if (failedPlaybackKeyRef.current !== playbackKey) {
+          failedPlaybackKeyRef.current = playbackKey;
+          setPlaybackFailed(true);
+          console.error('[AchourNativePlaybackFailed]', {
+            reason,
+            title: displayTitle,
+            isLive,
+            url: activeStreamUrl,
+            snapshot: snapshotObj
+          });
+          onPlaybackFailedRef.current?.(activeVodRef.current);
+        }
+      };
+
       let pollTickCount = 0;
       const pollInterval = setInterval(() => {
         if (!isCurrentPlayback()) return;
@@ -1159,30 +1220,45 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
           }
 
           const snapUrl = typeof nativeSnap?.url === 'string' ? nativeSnap.url.trim() : '';
+          const snapCurrentUrl = typeof nativeSnap?.currentUrl === 'string' ? nativeSnap.currentUrl.trim() : '';
           const snapState = typeof nativeSnap?.playbackState === 'string' ? nativeSnap.playbackState.toUpperCase() : '';
-          const snapMatchesActive =
-            Boolean(snapUrl) &&
-            (snapUrl === activeStreamUrl.trim() ||
-              (Boolean(rawActiveStreamUrl) && snapUrl === rawActiveStreamUrl.trim()));
+          const snapUrlList = [snapUrl, snapCurrentUrl].filter(Boolean);
+          const snapMatchesActive = snapUrlList.some((su) => {
+            if (activeCandidateUrls.includes(su)) return true;
+            const canon = canonicalizeStreamMatchUrl(su);
+            if (canon && activeCanonicalUrls.has(canon)) return true;
+            const stem = stripLiveExtensionForMatch(canon);
+            return Boolean(stem && activeStemUrls.has(stem));
+          });
+          const renderedFrames = Number(nativeSnap?.renderedVideoFrames || 0);
 
-          if (nativePlaying && !nativeHasError && snapState !== 'ERROR') {
+          if (
+            snapMatchesActive &&
+            !nativeHasError &&
+            snapState !== 'ERROR' &&
+            (nativePlaying || snapState === 'READY' || renderedFrames > 0 || (Number.isFinite(pos) && pos > 0.5))
+          ) {
+            nativeRealPlaybackStarted = true;
+          }
+
+          if (nativePlaying && !nativeHasError && snapState !== 'ERROR' && snapMatchesActive) {
             failedPlaybackKeyRef.current = '';
             setPlaybackFailed(prev => (prev ? false : prev));
           }
 
-          if (nativeHasError && (snapState === 'ERROR' || snapState === 'IDLE') && !nativePlaying && snapMatchesActive && failedPlaybackKeyRef.current !== playbackKey) {
-            failedPlaybackKeyRef.current = playbackKey;
-            setPlaybackFailed(true);
-            console.error('[AchourNativePlaybackFailed]', {
-              title: displayTitle,
-              isLive,
-              url: activeStreamUrl,
-              snapshot: nativeSnap
-            });
-            onPlaybackFailedRef.current?.(activeVodRef.current);
+          if (nativeHasError && (snapState === 'ERROR' || snapState === 'IDLE') && !nativePlaying && snapMatchesActive) {
+            triggerNativePlaybackFailure('NATIVE_SNAPSHOT_ERROR', nativeSnap);
+          } else if (
+            isLive &&
+            !nativeRealPlaybackStarted &&
+            !waitingForPromptRef.current &&
+            shouldAutoPlayRef.current &&
+            (nowTs - nativeEffectStartedAt) >= 19500
+          ) {
+            triggerNativePlaybackFailure('NATIVE_STARTUP_TIMEOUT', nativeSnap);
           }
 
-          if (nativePlaying && !nativeHasError && snapState === 'READY' && startedPlaybackKeyRef.current !== playbackKey) {
+          if (nativePlaying && !nativeHasError && snapState === 'READY' && snapMatchesActive && startedPlaybackKeyRef.current !== playbackKey) {
             startedPlaybackKeyRef.current = playbackKey;
             onPlaybackStartedRef.current?.(activeVodRef.current);
           }

@@ -174,6 +174,7 @@ public class AchourNativePlayerView extends FrameLayout {
 
     private int retryCount = 0;
     private static final int MAX_RETRIES = 6;
+    private static final int MAX_STARTUP_PLAYER_RETRIES = 1;
     private int playbackGeneration = 0;
     private int retryTargetGeneration = -1;
     private int watchdogTargetGeneration = -1;
@@ -195,8 +196,8 @@ public class AchourNativePlayerView extends FrameLayout {
     private volatile boolean builtFfmpegVideoVerifiedForHevc = false;
     private volatile boolean builtAudioSinkPcmVerified = false;
 
-    private String originalRequestedUrl = "";
-    private String currentUrl = "";
+    private volatile String originalRequestedUrl = "";
+    private volatile String currentUrl = "";
     private String currentOptionsJson = "{}";
     private String forcedStreamKind = AchourStreamUtils.KIND_AUTO;
     private String activeStreamKind = AchourStreamUtils.KIND_PROGRESSIVE;
@@ -401,6 +402,15 @@ public class AchourNativePlayerView extends FrameLayout {
             setMediaInternal(currentUrl, currentOptionsJson, true);
         }
     };
+
+    private static boolean isTerminalStartupHttpStatus(int status) {
+        return status == 400
+                || status == 401
+                || status == 403
+                || status == 404
+                || status == 410
+                || status == 451;
+    }
 
     private void declareTerminalPlaybackFailure(String reason) {
         recordDiag("TERMINAL_FAILURE", reason != null ? reason : "UNKNOWN", true);
@@ -2176,9 +2186,7 @@ public class AchourNativePlayerView extends FrameLayout {
                         } catch (Exception ignored) {
                         }
                     } else {
-                        cachedPlaybackState = "ERROR";
-                        cachedHasError = true;
-                        cachedIsPlaying = false;
+                        declareTerminalPlaybackFailure("BEHIND_LIVE_WINDOW_EXHAUSTED");
                     }
                     return;
                 }
@@ -2276,15 +2284,29 @@ public class AchourNativePlayerView extends FrameLayout {
                     }
                 }
 
+                if (!hasReachedReadyForCurrentMedia) {
+                    if (isTerminalStartupHttpStatus(cachedLastHttpStatus)) {
+                        declareTerminalPlaybackFailure("STARTUP_HTTP_" + cachedLastHttpStatus);
+                        return;
+                    }
+                    if (retryCount < MAX_STARTUP_PLAYER_RETRIES) {
+                        retryCount++;
+                        long delay = 400L * retryCount;
+                        retryTargetGeneration = playbackGeneration;
+                        mainHandler.postDelayed(retryRunnable, delay);
+                    } else {
+                        declareTerminalPlaybackFailure("STARTUP_PLAYER_ERROR_" + diag.errorCodeName);
+                    }
+                    return;
+                }
+
                 if (retryCount < MAX_RETRIES) {
                     retryCount++;
                     long delay = Math.min(3000L, 400L * retryCount);
                     retryTargetGeneration = playbackGeneration;
                     mainHandler.postDelayed(retryRunnable, delay);
                 } else {
-                    cachedPlaybackState = "ERROR";
-                    cachedHasError = true;
-                    cachedIsPlaying = false;
+                    declareTerminalPlaybackFailure("PLAYER_ERROR_" + diag.errorCodeName);
                 }
             }
 
@@ -2546,11 +2568,17 @@ public class AchourNativePlayerView extends FrameLayout {
     }
 
     public void setMedia(String url, String optionsJson) {
+        if (url == null || url.trim().isEmpty()) {
+            originalRequestedUrl = "";
+            currentUrl = "";
+            declareTerminalPlaybackFailure("EMPTY_MEDIA_URL");
+            return;
+        }
         triedFallbackFormat = false;
         triedContainerSwitch = false;
         forcedStreamKind = AchourStreamUtils.KIND_AUTO;
-        originalRequestedUrl = url != null ? url.trim() : "";
-        String targetUrl = url;
+        originalRequestedUrl = url.trim();
+        String targetUrl = originalRequestedUrl;
         String rememberedAlt = getRememberedAlternateUrl(url);
         if (rememberedAlt != null) {
             targetUrl = rememberedAlt;
@@ -2772,7 +2800,10 @@ public class AchourNativePlayerView extends FrameLayout {
             buildExoPlayer(getContext(), isLiveStream);
         }
 
-        if (player == null) return;
+        if (player == null) {
+            declareTerminalPlaybackFailure("PLAYER_UNAVAILABLE");
+            return;
+        }
 
         String trimmedUrl = this.currentUrl;
         MediaItem.Builder item =
@@ -2973,47 +3004,54 @@ public class AchourNativePlayerView extends FrameLayout {
                         ? liveMediaSourceFactory
                         : persistentMediaSourceFactory);
 
-        if (isHlsStream && activeHlsFactory != null) {
-            if (initialPosMs != C.TIME_UNSET) {
-                player.setMediaSource(
-                        activeHlsFactory.createMediaSource(builtItem),
-                        initialPosMs
-                );
+        try {
+            if (isHlsStream && activeHlsFactory != null) {
+                if (initialPosMs != C.TIME_UNSET) {
+                    player.setMediaSource(
+                            activeHlsFactory.createMediaSource(builtItem),
+                            initialPosMs
+                    );
+                } else {
+                    player.setMediaSource(
+                            activeHlsFactory.createMediaSource(builtItem),
+                            true
+                    );
+                }
+            } else if (activeMediaFactory != null) {
+                if (initialPosMs != C.TIME_UNSET) {
+                    player.setMediaSource(
+                            activeMediaFactory.createMediaSource(builtItem),
+                            initialPosMs
+                    );
+                } else {
+                    player.setMediaSource(
+                            activeMediaFactory.createMediaSource(builtItem),
+                            true
+                    );
+                }
             } else {
-                player.setMediaSource(
-                        activeHlsFactory.createMediaSource(builtItem),
-                        true
-                );
+                if (initialPosMs != C.TIME_UNSET) {
+                    player.setMediaItem(builtItem, initialPosMs);
+                } else {
+                    player.setMediaItem(builtItem, true);
+                }
             }
-        } else if (activeMediaFactory != null) {
-            if (initialPosMs != C.TIME_UNSET) {
-                player.setMediaSource(
-                        activeMediaFactory.createMediaSource(builtItem),
-                        initialPosMs
-                );
-            } else {
-                player.setMediaSource(
-                        activeMediaFactory.createMediaSource(builtItem),
-                        true
-                );
-            }
-        } else {
-            if (initialPosMs != C.TIME_UNSET) {
-                player.setMediaItem(builtItem, initialPosMs);
-            } else {
-                player.setMediaItem(builtItem, true);
-            }
-        }
 
-        if (initialPosMs != C.TIME_UNSET) {
-            cachedPositionMs = initialPosMs;
-        }
+            if (initialPosMs != C.TIME_UNSET) {
+                cachedPositionMs = initialPosMs;
+            }
 
-        float effectiveVolume = (isMultiSlot && isFallbackAttempt) ? currentVolume : initialVolume;
-        currentVolume = effectiveVolume;
-        player.setVolume(effectiveVolume);
-        player.setPlayWhenReady(autoPlay);
-        player.prepare();
+            float effectiveVolume = (isMultiSlot && isFallbackAttempt) ? currentVolume : initialVolume;
+            currentVolume = effectiveVolume;
+            player.setVolume(effectiveVolume);
+            player.setPlayWhenReady(autoPlay);
+            player.prepare();
+        } catch (Exception prepareEx) {
+            cachedLastErrorCodeName = "PREPARE_EXCEPTION";
+            cachedLastErrorMessage = prepareEx.getMessage() != null ? prepareEx.getMessage() : "";
+            cachedLastErrorCauseChain = AchourStreamUtils.buildThrowableChain(prepareEx);
+            declareTerminalPlaybackFailure("PREPARE_EXCEPTION: " + prepareEx.getClass().getSimpleName());
+        }
     }
 
     public void setResizeMode(String mode) {
@@ -3524,6 +3562,7 @@ public class AchourNativePlayerView extends FrameLayout {
             obj.put("url", (originalRequestedUrl != null && !originalRequestedUrl.isEmpty())
                     ? originalRequestedUrl
                     : (currentUrl != null ? currentUrl : ""));
+            obj.put("currentUrl", currentUrl != null ? currentUrl : "");
             return obj.toString();
         } catch (Exception ignored) {
             return "{}";
