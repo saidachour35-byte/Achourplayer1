@@ -371,13 +371,23 @@ public final class AchourStreamUtils {
      * so connection pools stay shared while zero extra connections are opened (safe for max_connections=1).
      */
     public static final class StreamProbeTracker implements Interceptor {
+        public volatile int activeGeneration = 0;
         public volatile int lastHttpStatus = 0;
+        public volatile long lastHttp2xxAtMs = 0L;
+        public volatile int http2xxCount = 0;
         public volatile String lastFinalUrl = "";
         public volatile String lastContentType = "";
         public volatile String lastDetectedKind = KIND_AMBIGUOUS;
 
         public void reset() {
+            reset(activeGeneration);
+        }
+
+        public void reset(int generation) {
+            activeGeneration = generation;
             lastHttpStatus = 0;
+            lastHttp2xxAtMs = 0L;
+            http2xxCount = 0;
             lastFinalUrl = "";
             lastContentType = "";
             lastDetectedKind = KIND_AMBIGUOUS;
@@ -386,13 +396,21 @@ public final class AchourStreamUtils {
         @Override
         public Response intercept(Chain chain) throws IOException {
             Request request = chain.request();
+            Integer reqGen = request.tag(Integer.class);
             Response response = chain.proceed(request);
             try {
+                if (reqGen != null && reqGen != activeGeneration) {
+                    return response;
+                }
                 String finalUrl = response.request().url().toString();
                 String contentType = response.header("Content-Type", "");
                 int code = response.code();
 
                 lastHttpStatus = code;
+                if (code >= 200 && code < 400) {
+                    lastHttp2xxAtMs = System.currentTimeMillis();
+                    http2xxCount++;
+                }
 
                 boolean isSegment = isMediaSegmentUrl(finalUrl);
                 if (!isSegment || lastFinalUrl.isEmpty()) {

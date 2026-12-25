@@ -396,6 +396,8 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
   const lastSavedProgressSecRef = useRef<number>(-1);
   const startedPlaybackKeyRef = useRef<string>('');
   const preDispatchedStreamKeyRef = useRef<string>('');
+  const preDispatchedRequestIdRef = useRef<string>('');
+  const nativeRequestSeqRef = useRef<number>(0);
   const failedPlaybackKeyRef = useRef<string>('');
   const webFatalReadyRef = useRef<boolean>(false);
   const webRawFallbackTriedRef = useRef<boolean>(false);
@@ -1085,7 +1087,11 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
 
       const currentDispatchKey = `${vodId}__${activeStreamUrl}`;
       const wasPreDispatched = isLive && !isPreviewRef.current && preDispatchedStreamKeyRef.current === currentDispatchKey;
+      const activeNativeRequestId = (wasPreDispatched && preDispatchedRequestIdRef.current)
+        ? preDispatchedRequestIdRef.current
+        : `req_${Date.now()}_${++nativeRequestSeqRef.current}`;
       preDispatchedStreamKeyRef.current = '';
+      preDispatchedRequestIdRef.current = '';
 
       if (wasPreDispatched) {
         setIsPlaying(!shouldHoldForPrompt);
@@ -1096,6 +1102,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
           native.showPlayer(
             activeStreamUrl,
             JSON.stringify({
+              requestId: activeNativeRequestId,
               title: displayTitle,
               isLive,
               engine: 'exoplayer',
@@ -1146,6 +1153,10 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
       };
       syncNativeResolution();
       const nativeEffectStartedAt = Date.now();
+      let nativeLastProgressAt = nativeEffectStartedAt;
+      let nativeHasNetworkOrMediaProgress = false;
+      let nativeLastBytesLoaded = 0;
+      let nativeLastBufferedMs = 0;
       let nativeRealPlaybackStarted = false;
       const activeCandidateUrls = Array.from(
         new Set(
@@ -1182,6 +1193,13 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
       let pollTickCount = 0;
       const pollInterval = setInterval(() => {
         if (!isCurrentPlayback()) return;
+        const optTarget = optimisticZapChRef.current;
+        if (optTarget) {
+          const optId = String(optTarget.stream_id || optTarget.id || '');
+          if (optId && optId !== String(activeVod?.stream_id || activeVod?.id || '')) {
+            return;
+          }
+        }
         pollTickCount += 1;
         try {
           const nowTs = Date.now();
@@ -1219,26 +1237,60 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
             }
           }
 
+          const snapReqId = typeof nativeSnap?.requestId === 'string' ? nativeSnap.requestId.trim() : '';
+          if (snapReqId && snapReqId !== activeNativeRequestId) {
+            return;
+          }
+
           const snapUrl = typeof nativeSnap?.url === 'string' ? nativeSnap.url.trim() : '';
           const snapCurrentUrl = typeof nativeSnap?.currentUrl === 'string' ? nativeSnap.currentUrl.trim() : '';
           const snapState = typeof nativeSnap?.playbackState === 'string' ? nativeSnap.playbackState.toUpperCase() : '';
           const snapUrlList = [snapUrl, snapCurrentUrl].filter(Boolean);
-          const snapMatchesActive = snapUrlList.some((su) => {
-            if (activeCandidateUrls.includes(su)) return true;
-            const canon = canonicalizeStreamMatchUrl(su);
-            if (canon && activeCanonicalUrls.has(canon)) return true;
-            const stem = stripLiveExtensionForMatch(canon);
-            return Boolean(stem && activeStemUrls.has(stem));
-          });
+          const snapMatchesActive =
+            (snapReqId !== '' && snapReqId === activeNativeRequestId) ||
+            snapUrlList.some((su) => {
+              if (activeCandidateUrls.includes(su)) return true;
+              const canon = canonicalizeStreamMatchUrl(su);
+              if (canon && activeCanonicalUrls.has(canon)) return true;
+              const stem = stripLiveExtensionForMatch(canon);
+              return Boolean(stem && activeStemUrls.has(stem));
+            });
           const renderedFrames = Number(nativeSnap?.renderedVideoFrames || 0);
+          const snapHttpStatus = Number(nativeSnap?.httpStatus || 0);
+          const snapBufferedMs = Number(nativeSnap?.bufferedMs || 0);
+          const snapBytesLoaded = Number(nativeSnap?.bytesLoaded || 0);
+          const snapTracksDetected = Boolean(nativeSnap?.tracksDetected);
+          const snapHasReachedReady = Boolean(nativeSnap?.hasReachedReady);
+          const snapLastProgressAgeMs =
+            typeof nativeSnap?.lastProgressAgeMs === 'number' ? nativeSnap.lastProgressAgeMs : -1;
 
           if (
             snapMatchesActive &&
             !nativeHasError &&
             snapState !== 'ERROR' &&
-            (nativePlaying || snapState === 'READY' || renderedFrames > 0 || (Number.isFinite(pos) && pos > 0.5))
+            (nativePlaying || snapState === 'READY' || snapHasReachedReady || renderedFrames > 0 || (Number.isFinite(pos) && pos > 0.5))
           ) {
             nativeRealPlaybackStarted = true;
+            nativeHasNetworkOrMediaProgress = true;
+            nativeLastProgressAt = nowTs;
+          } else if (snapMatchesActive && !nativeHasError && snapState !== 'ERROR') {
+            const httpOk = snapHttpStatus >= 200 && snapHttpStatus < 400;
+            const bytesGrew = snapBytesLoaded > nativeLastBytesLoaded;
+            const bufferGrew = snapBufferedMs > nativeLastBufferedMs;
+            const recentNativeProg = snapLastProgressAgeMs >= 0 && snapLastProgressAgeMs < 2500;
+            if (bytesGrew) nativeLastBytesLoaded = snapBytesLoaded;
+            if (bufferGrew) nativeLastBufferedMs = snapBufferedMs;
+            if (httpOk || bytesGrew || bufferGrew || snapTracksDetected || recentNativeProg) {
+              nativeHasNetworkOrMediaProgress = true;
+              if (
+                bytesGrew ||
+                bufferGrew ||
+                snapTracksDetected ||
+                (snapLastProgressAgeMs >= 0 && snapLastProgressAgeMs < 1000)
+              ) {
+                nativeLastProgressAt = nowTs;
+              }
+            }
           }
 
           if (nativePlaying && !nativeHasError && snapState !== 'ERROR' && snapMatchesActive) {
@@ -1246,16 +1298,24 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
             setPlaybackFailed(prev => (prev ? false : prev));
           }
 
-          if (nativeHasError && (snapState === 'ERROR' || snapState === 'IDLE') && !nativePlaying && snapMatchesActive) {
+          if (snapMatchesActive && (nativeHasError || snapState === 'ERROR') && !nativePlaying) {
             triggerNativePlaybackFailure('NATIVE_SNAPSHOT_ERROR', nativeSnap);
           } else if (
             isLive &&
             !nativeRealPlaybackStarted &&
             !waitingForPromptRef.current &&
-            shouldAutoPlayRef.current &&
-            (nowTs - nativeEffectStartedAt) >= 19500
+            shouldAutoPlayRef.current
           ) {
-            triggerNativePlaybackFailure('NATIVE_STARTUP_TIMEOUT', nativeSnap);
+            const elapsedMs = nowTs - nativeEffectStartedAt;
+            const idleMs = nowTs - nativeLastProgressAt;
+            if (!nativeHasNetworkOrMediaProgress && elapsedMs >= 8000) {
+              triggerNativePlaybackFailure('NATIVE_STARTUP_NO_PROGRESS', nativeSnap);
+            } else if (
+              nativeHasNetworkOrMediaProgress &&
+              ((idleMs >= 7500 && elapsedMs >= 9500) || elapsedMs >= 16000)
+            ) {
+              triggerNativePlaybackFailure('NATIVE_STARTUP_PROGRESS_STALLED', nativeSnap);
+            }
           }
 
           if (nativePlaying && !nativeHasError && snapState === 'READY' && snapMatchesActive && startedPlaybackKeyRef.current !== playbackKey) {
@@ -2750,6 +2810,8 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
   const zapToLiveChannel = useCallback((targetCh: any) => {
     if (!targetCh) return;
     optimisticZapChRef.current = targetCh;
+    failedPlaybackKeyRef.current = '';
+    setPlaybackFailed(false);
     if (optimisticZapTimerRef.current) clearTimeout(optimisticZapTimerRef.current);
     optimisticZapTimerRef.current = setTimeout(() => {
       optimisticZapChRef.current = null;
@@ -2778,10 +2840,13 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
             targetCh?.title ||
             'vod_1';
           if (native && targetUrl) {
+            const zapReqId = `req_${Date.now()}_${++nativeRequestSeqRef.current}`;
             preDispatchedStreamKeyRef.current = `${targetCleanId}__${targetUrl}`;
+            preDispatchedRequestIdRef.current = zapReqId;
             native.showPlayer(
               targetUrl,
               JSON.stringify({
+                requestId: zapReqId,
                 title: targetCh.title || targetCh.name || displayTitle,
                 isLive: true,
                 engine: 'exoplayer',
