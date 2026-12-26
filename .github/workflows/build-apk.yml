@@ -78,7 +78,7 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x android/gradlew
 
-      - name: Build Debug & Release APKs (with Retry/Backoff)
+      - name: Build Release APK (with Retry/Backoff)
         working-directory: android
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -88,7 +88,7 @@ jobs:
           attempt=1
           max_attempts=4
           delay=15
-          until ./gradlew assembleDebug assembleRelease --no-daemon --max-workers=2; do
+          until ./gradlew assembleRelease --no-daemon --max-workers=2; do
             if [ "$attempt" -ge "$max_attempts" ]; then
               echo "Gradle build failed after ${max_attempts} attempts."
               exit 1
@@ -105,16 +105,6 @@ jobs:
           if ls android/app/build/outputs/apk/release/*.apk 1> /dev/null 2>&1; then
             cp android/app/build/outputs/apk/release/*.apk apk-artifacts/achour-player-release.apk
           fi
-          if ls android/app/build/outputs/apk/debug/*.apk 1> /dev/null 2>&1; then
-            cp android/app/build/outputs/apk/debug/*.apk apk-artifacts/achour-player-debug.apk
-          fi
-
-      - name: Upload Debug APK Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: achour-player-debug-apk
-          path: apk-artifacts/achour-player-debug.apk
-          if-no-files-found: ignore
 
       - name: Upload Release APK Artifact
         uses: actions/upload-artifact@v4
@@ -133,7 +123,6 @@ jobs:
           prerelease: false
           generate_release_notes: true
           files: |
-            apk-artifacts/*.apk
+            apk-artifacts/achour-player-release.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
