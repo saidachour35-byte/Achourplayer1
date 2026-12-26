@@ -3735,9 +3735,15 @@ public class AchourNativePlayerView extends FrameLayout {
         boolean isHlsStream = AchourStreamUtils.KIND_HLS.equals(resolvedKind);
 
         if (!hasExplicitConnectionHeader) {
-            // Live progressive MPEG-TS streams (including progressive public M3U) hold open chunked HTTP sockets;
-            // closing prevents stale/single-connection sockets from stalling consecutive zaps while HLS keeps keep-alive.
-            rawHeaders.put("Connection", (isLiveStream && !isHlsStream) ? "close" : "keep-alive");
+            boolean isAmbiguousPublicM3u = isPublicM3u
+                    && AchourStreamUtils.KIND_AUTO.equals(forcedStreamKind)
+                    && AchourStreamUtils.KIND_AMBIGUOUS.equals(urlDetectedKind);
+
+            // Do not force Connection: close before stream type is known on Public M3U.
+            rawHeaders.put(
+                    "Connection",
+                    (isLiveStream && !isHlsStream && !isAmbiguousPublicM3u) ? "close" : "keep-alive"
+            );
         }
 
         AchourStreamUtils.NormalizedHeaders normalizedHeaders =
