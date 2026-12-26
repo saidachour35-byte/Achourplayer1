@@ -169,6 +169,8 @@ public class AchourNativePlayerView extends FrameLayout {
     private DefaultBandwidthMeter sharedBandwidthMeter;
     private static volatile OkHttpClient sharedOkHttpClient;
     private static volatile OkHttpClient multiSlotOkHttpClient;
+    // Disabled to isolate whether the extra pre-flight HTTP request breaks first-attempt Public M3U playback.
+    private static final boolean ENABLE_PUBLIC_M3U_PRE_PROBE = false;
     private static final ExecutorService publicM3uProbeExecutor =
             Executors.newFixedThreadPool(2, runnable -> {
                 Thread thread = new Thread(runnable, "AchourPublicM3uProbe");
@@ -3496,7 +3498,8 @@ public class AchourNativePlayerView extends FrameLayout {
             }
         }
 
-        boolean shouldPreProbePublicKind = !isMultiSlot
+        boolean shouldPreProbePublicKind = ENABLE_PUBLIC_M3U_PRE_PROBE
+                && !isMultiSlot
                 && isLiveStream
                 && isPublicM3u
                 && !isFallbackAttempt
