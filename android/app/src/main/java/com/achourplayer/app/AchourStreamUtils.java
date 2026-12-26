@@ -315,6 +315,25 @@ public final class AchourStreamUtils {
         }
     }
 
+    public static boolean isDifferentHlsSubPlaylistUrl(String failedUrl, String mainPlaylistUrl) {
+        if (failedUrl == null || mainPlaylistUrl == null) return false;
+        String fTrim = failedUrl.trim();
+        String mTrim = mainPlaylistUrl.trim();
+        if (fTrim.isEmpty() || mTrim.isEmpty()) return false;
+        try {
+            Uri f = Uri.parse(fTrim);
+            Uri m = Uri.parse(mTrim);
+            String fp = f.getPath() != null ? f.getPath().toLowerCase(Locale.ROOT) : "";
+            String mp = m.getPath() != null ? m.getPath().toLowerCase(Locale.ROOT) : "";
+            if (!fp.endsWith(".m3u8")) return false;
+            String fh = f.getHost() != null ? f.getHost().toLowerCase(Locale.ROOT) : "";
+            String mh = m.getHost() != null ? m.getHost().toLowerCase(Locale.ROOT) : "";
+            return !fp.equals(mp) || (!fh.isEmpty() && !mh.isEmpty() && !fh.equals(mh));
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     public static boolean isLikelyXtreamUrl(String url) {
         if (url == null || url.trim().isEmpty()) return false;
         try {
@@ -528,14 +547,20 @@ public final class AchourStreamUtils {
                     if (reqGen != null && (reqGen <= 0 || reqGen != activeGeneration)) {
                         return response;
                     }
-                    lastHttpStatus = code;
-                    if (code >= 200 && code < 400) {
-                        lastHttp2xxAtMs = System.currentTimeMillis();
-                        http2xxCount++;
-                    }
-                    if (!isSegment || lastFinalUrl.isEmpty()) {
-                        lastFinalUrl = finalUrl;
-                        lastContentType = safeContentType;
+                    boolean isSubPlaylistFail = code >= 400
+                            && !isSegment
+                            && !lastFinalUrl.isEmpty()
+                            && isDifferentHlsSubPlaylistUrl(finalUrl, lastFinalUrl);
+                    if (!isSubPlaylistFail) {
+                        lastHttpStatus = code;
+                        if (code >= 200 && code < 400) {
+                            lastHttp2xxAtMs = System.currentTimeMillis();
+                            http2xxCount++;
+                        }
+                        if (!isSegment || lastFinalUrl.isEmpty()) {
+                            lastFinalUrl = finalUrl;
+                            lastContentType = safeContentType;
+                        }
                     }
                     if (allowHlsSameOriginQueryFallback && isManifestResponse) {
                         HttpUrl finalHttpUrl = response.request().url();
@@ -548,7 +573,7 @@ public final class AchourStreamUtils {
                             manifestUrlNoQuery = finalHttpUrl.newBuilder().query(null).build().toString();
                         }
                     }
-                    shouldInspectKind = KIND_AMBIGUOUS.equals(lastDetectedKind);
+                    shouldInspectKind = !isSubPlaylistFail && KIND_AMBIGUOUS.equals(lastDetectedKind);
                     canPeekBody = allowBodyPeek && shouldInspectKind;
                 }
 

@@ -50,6 +50,7 @@ public class AchourNativeBridge {
     private FrameLayout.LayoutParams layoutParams;
     private boolean wasPlayingBeforePause = false;
     private boolean transparencyConfigured = false;
+    private boolean launchBackgroundCleared = false;
     private int lastBoundX = Integer.MIN_VALUE;
     private int lastBoundY = Integer.MIN_VALUE;
     private int lastBoundW = Integer.MIN_VALUE;
@@ -118,6 +119,7 @@ public class AchourNativeBridge {
     private void ensureWebViewTransparent(ViewGroup rootView) {
         if (!transparencyConfigured) {
             transparencyConfigured = true;
+            launchBackgroundCleared = true;
             try {
                 activity.getWindow().setBackgroundDrawable(new ColorDrawable(Color.parseColor("#020205")));
             } catch (Exception ignored) {
@@ -138,7 +140,8 @@ public class AchourNativeBridge {
     @JavascriptInterface
     public void clearLaunchBackground() {
         mainHandler.post(() -> {
-            if (isExitingApp || activity.isFinishing() || activity.isDestroyed()) return;
+            if (launchBackgroundCleared || isExitingApp || activity.isFinishing() || activity.isDestroyed()) return;
+            launchBackgroundCleared = true;
             try {
                 AchourDiagnosticStore.getInstance(activity.getApplicationContext())
                         .recordSplashEvent("android_native", "NATIVE_CLEAR_LAUNCH_BG", "transparencyConfigured=" + transparencyConfigured, "", System.currentTimeMillis(), false);

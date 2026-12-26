@@ -284,14 +284,22 @@ export default function App() {
     };
   }, []);
 
+  const launchBgClearedRef = useRef<boolean>(false);
+  const lastResumeRecoverMsRef = useRef<number>(0);
+  const clearNativeLaunchBgOnce = (reason: string) => {
+    if (launchBgClearedRef.current) return;
+    launchBgClearedRef.current = true;
+    try {
+      recordStartupDiag('react_app', 'REACT_CLEAR_LAUNCH_BG_CALL', `reason=${reason}`);
+      (window as any).AchourNative?.clearLaunchBackground?.();
+    } catch {}
+  };
+
   useEffect(() => {
     const isFireTV = isFireTVDevice();
     if (!showSplash) {
       recordStartupDiag('react_app', 'REACT_HOME_VISIBLE', `isFireTv=${isFireTV} splashFirstPainted=${splashFirstPainted}`);
-      try {
-        recordStartupDiag('react_app', 'REACT_CLEAR_LAUNCH_BG_CALL', 'reason=showSplash_false');
-        (window as any).AchourNative?.clearLaunchBackground?.();
-      } catch {}
+      clearNativeLaunchBgOnce('showSplash_false');
       return;
     }
     const mountFallbackTimer = setTimeout(() => {
@@ -309,11 +317,8 @@ export default function App() {
   }, [showSplash]);
 
   useEffect(() => {
-    if (splashFirstPainted && isFireTVDevice()) {
-      try {
-        recordStartupDiag('react_app', 'REACT_CLEAR_LAUNCH_BG_CALL', 'reason=splashFirstPainted_firetv');
-        (window as any).AchourNative?.clearLaunchBackground?.();
-      } catch {}
+    if (splashFirstPainted) {
+      clearNativeLaunchBgOnce(isFireTVDevice() ? 'splashFirstPainted_firetv' : 'splashFirstPainted');
     }
   }, [splashFirstPainted]);
 
@@ -334,11 +339,11 @@ export default function App() {
     };
 
     const recoverUiFromForeground = () => {
+      const now = Date.now();
+      if (now - lastResumeRecoverMsRef.current < 250) return;
+      lastResumeRecoverMsRef.current = now;
       try {
         StatusBar.hide().catch(() => {});
-      } catch {}
-      try {
-        (window as any).AchourNative?.clearLaunchBackground?.();
       } catch {}
 
       // Defer one frame so React components finish handling resume first

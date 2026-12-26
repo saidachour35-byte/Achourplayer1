@@ -14,4 +14,4 @@ import { initBootDiagnostics, recordStartupDiag } from './utils/diagnosticServic
 
 initBootDiagnostics();
 createRoot(document.getElementById('root')!).render(<App />);
-recordStartupDiag('html_pre_splash', 'HTML_PRE_SPLASH_HIDDEN', 'React root mounted and replaced static pre-splash');
+recordStartupDiag('react_app', 'REACT_ROOT_MOUNTED', 'React root mounted directly after native launch screen');
