@@ -467,6 +467,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
   const [playbackFailed, setPlaybackFailed] = useState<boolean>(false);
   const playbackFailedRef = useRef<boolean>(false);
   playbackFailedRef.current = playbackFailed;
+  const webLiveAttemptStartedAtRef = useRef<number>(0);
   const isPlayingRef = useRef<boolean>(isPlaying);
 
   const isNativeActive = isNativeApp() && typeof window !== 'undefined' && !!(window as any).AchourNative;
@@ -986,6 +987,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
     setSelectedSubtitle(prev => (prev === -1 ? prev : -1));
     setRealResolution(prev => (prev ? '' : prev));
     setPlaybackFailed(false);
+    webLiveAttemptStartedAtRef.current = Date.now();
     webFatalReadyRef.current = false;
     webRawFallbackTriedRef.current = false;
     webDirectRetryAttemptedRef.current = false;
@@ -1305,7 +1307,15 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
             setPlaybackFailed(prev => (prev ? false : prev));
           }
 
-          if (snapMatchesActive && (nativeHasError || snapState === 'ERROR') && !nativePlaying) {
+          const snapElapsedMs = Number(nativeSnap?.startupElapsedMs || 0);
+          const effectiveLiveElapsedMs = Math.max(nowTs - nativeEffectStartedAt, snapElapsedMs);
+          const canShowNativeErrorNow =
+            !isLive ||
+            nativeRealPlaybackStarted ||
+            snapHasReachedReady ||
+            effectiveLiveElapsedMs >= 19500;
+
+          if (snapMatchesActive && (nativeHasError || snapState === 'ERROR') && !nativePlaying && canShowNativeErrorNow) {
             triggerNativePlaybackFailure('NATIVE_SNAPSHOT_ERROR', nativeSnap);
           } else if (
             isLive &&
@@ -1316,9 +1326,9 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
           ) {
             const elapsedMs = nowTs - nativeEffectStartedAt;
             const idleMs = nowTs - nativeLastProgressAt;
-            // Let Native's own liveStartupWatchdog handle all normal startup/recovery (up to ~28s);
+            // Let Native's own liveStartupWatchdog + 19.5s guard handle all startup/recovery (up to ~38s);
             // React only intervenes as a last-resort guard if Native stops updating altogether.
-            if (elapsedMs >= 40000 && idleMs >= 15000) {
+            if (elapsedMs >= 45000 && idleMs >= 15000) {
               triggerNativePlaybackFailure('NATIVE_UNRESPONSIVE_GUARD', nativeSnap);
             }
           }
@@ -1500,24 +1510,33 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
       hls.attachMedia(video);
       hls.loadSource(activeStreamUrl);
 
-      // Activity-aware startup & NO SIGNAL monitor (distinguishes active slow streams from dead/silent ones)
+      // Activity-aware startup & NO SIGNAL monitor (never shows NO SIGNAL before 19.5s, never interrupts slow loads)
+      const MIN_WEB_LIVE_NO_SIGNAL_MS = 19500;
+      const WEB_LIVE_MAX_CEILING_MS = 38000;
       const startedAt = Date.now();
       let lastProgressAt = startedAt;
       let hasManifest = false;
       let hasMediaData = false;
       let hasRealPlayback = false;
-      let webStartupRetried = false;
-      let terminalErrorSeen = false;
       let inFallback = false;
       let fallbackStartedAt = 0;
       let lastBufferedEnd = 0;
       let startupMonitorTimer: ReturnType<typeof setInterval> | null = null;
+      let deferredWebFailTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const clearDeferredWebFail = () => {
+        if (deferredWebFailTimer) {
+          clearTimeout(deferredWebFailTimer);
+          deferredWebFailTimer = null;
+        }
+      };
 
       const stopStartupMonitor = () => {
         if (startupMonitorTimer) {
           clearInterval(startupMonitorTimer);
           startupMonitorTimer = null;
         }
+        clearDeferredWebFail();
       };
 
       const markRealPlaybackStarted = () => {
@@ -1531,11 +1550,12 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
       const markStreamProgress = (hasMedia = false) => {
         if (!isCurrentPlayback()) return;
         lastProgressAt = Date.now();
+        clearDeferredWebFail();
         if (hasMedia) hasMediaData = true;
       };
 
-      const reportFatalWebFailure = () => {
-        if (!isCurrentPlayback()) return;
+      const commitFatalWebFailure = () => {
+        if (!isCurrentPlayback() || hasRealPlayback) return;
         stopStartupMonitor();
         clearHoldFrame();
         const failKey = `${vodId}__${resolvedEpisodeIndex}__${activeStreamUrl}`;
@@ -1544,6 +1564,23 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
           setPlaybackFailed(true);
           onPlaybackFailedRef.current?.(activeVodRef.current);
         }
+      };
+
+      const reportFatalWebFailure = () => {
+        if (!isCurrentPlayback() || hasRealPlayback) return;
+        if (isLive) {
+          const elapsed = Date.now() - startedAt;
+          if (elapsed < MIN_WEB_LIVE_NO_SIGNAL_MS) {
+            if (!deferredWebFailTimer) {
+              deferredWebFailTimer = setTimeout(() => {
+                deferredWebFailTimer = null;
+                commitFatalWebFailure();
+              }, Math.max(250, MIN_WEB_LIVE_NO_SIGNAL_MS - elapsed));
+            }
+            return;
+          }
+        }
+        commitFatalWebFailure();
       };
 
       const bindFirstFrameCallback = () => {
@@ -1607,37 +1644,31 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
           const elapsed = now - startedAt;
           const idleMs = now - lastProgressAt;
 
+          if (elapsed < MIN_WEB_LIVE_NO_SIGNAL_MS) {
+            return;
+          }
+
           if (inFallback) {
             const fbElapsed = now - fallbackStartedAt;
-            if (!hasMediaData && fbElapsed >= 4000) {
+            if (!hasMediaData && fbElapsed >= 8000) {
               reportFatalWebFailure();
-            } else if (hasMediaData && idleMs >= 7500 && video.readyState < 2) {
+            } else if (hasMediaData && idleMs >= 10000 && video.readyState < 2) {
               reportFatalWebFailure();
-            } else if (fbElapsed >= 18000) {
+            } else if (elapsed >= WEB_LIVE_MAX_CEILING_MS) {
               reportFatalWebFailure();
             }
             return;
           }
 
           if (!hasManifest && !hasMediaData) {
-            if (!webStartupRetried && !terminalErrorSeen && elapsed >= 4500) {
-              webStartupRetried = true;
-              try {
-                hls?.stopLoad();
-                hls?.startLoad(-1);
-              } catch (e) {}
-              video.play().catch(() => {});
-            } else if (elapsed >= 8500) {
-              reportFatalWebFailure();
-            }
+            reportFatalWebFailure();
             return;
           }
 
-          // Active stream (manifest/media data arrived): do not kill slow working channels at 6s;
-          // only fail if genuinely stalled with no new data or ceiling exceeded with zero decoded frames.
-          if (idleMs >= 8000 && video.readyState < 2) {
+          // Active slow stream (manifest/media data arrived): grant extra time while making progress
+          if (idleMs >= 10000 && video.readyState < 2) {
             reportFatalWebFailure();
-          } else if (elapsed >= 22000) {
+          } else if (elapsed >= WEB_LIVE_MAX_CEILING_MS) {
             reportFatalWebFailure();
           }
         }, 500);
@@ -1830,10 +1861,6 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
             (httpStatus === 404 || httpStatus === 410 || httpStatus === 451);
           const isDefinitelyDeadProxyResponse = isTerminalHttpError && (isManifestOrLevelFatal || isFragHardFatal);
 
-          if (isDefinitelyDeadProxyResponse) {
-            terminalErrorSeen = true;
-          }
-
           console.warn('[VodPlayerModal] HLS Fatal Error:', data.type, data.details, 'http:', httpStatus, 'count:', hlsErrorCount);
           if (hlsErrorCount <= 2 && data.type === Hls.ErrorTypes.MEDIA_ERROR) {
             try { hls?.recoverMediaError(); } catch (e) {}
@@ -1953,19 +1980,29 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
         }
       };
     } else {
+      const MIN_WEB_DIRECT_NO_SIGNAL_MS = 19500;
+      const WEB_DIRECT_MAX_CEILING_MS = 38000;
       const startedAt = Date.now();
       let lastProgressAt = startedAt;
       let hasMediaData = false;
-      let directStartupRetried = false;
       let directStartupStarted = false;
       let lastBufferedEnd = 0;
       let directMonitorTimer: ReturnType<typeof setInterval> | null = null;
+      let deferredDirectFailTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const clearDeferredDirectFail = () => {
+        if (deferredDirectFailTimer) {
+          clearTimeout(deferredDirectFailTimer);
+          deferredDirectFailTimer = null;
+        }
+      };
 
       const stopDirectMonitor = () => {
         if (directMonitorTimer) {
           clearInterval(directMonitorTimer);
           directMonitorTimer = null;
         }
+        clearDeferredDirectFail();
       };
       const markDirectStarted = () => {
         if (!isCurrentPlayback()) return;
@@ -1974,8 +2011,8 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
         stopDirectMonitor();
         clearHoldFrame();
       };
-      const reportDirectFailure = () => {
-        if (!isCurrentPlayback()) return;
+      const commitDirectFailure = () => {
+        if (!isCurrentPlayback() || directStartupStarted) return;
         stopDirectMonitor();
         clearHoldFrame();
         const failKey = `${vodId}__${resolvedEpisodeIndex}__${activeStreamUrl}`;
@@ -1984,6 +2021,22 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
           setPlaybackFailed(true);
           onPlaybackFailedRef.current?.(activeVodRef.current);
         }
+      };
+      const reportDirectFailure = () => {
+        if (!isCurrentPlayback() || directStartupStarted) return;
+        if (isLive) {
+          const elapsed = Date.now() - startedAt;
+          if (elapsed < MIN_WEB_DIRECT_NO_SIGNAL_MS) {
+            if (!deferredDirectFailTimer) {
+              deferredDirectFailTimer = setTimeout(() => {
+                deferredDirectFailTimer = null;
+                commitDirectFailure();
+              }, Math.max(250, MIN_WEB_DIRECT_NO_SIGNAL_MS - elapsed));
+            }
+            return;
+          }
+        }
+        commitDirectFailure();
       };
 
       const bindDirectFrameCallback = () => {
@@ -2013,6 +2066,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
       const onDirectMediaData = () => {
         hasMediaData = true;
         lastProgressAt = Date.now();
+        clearDeferredDirectFail();
       };
       const onDirectProgress = () => {
         try {
@@ -2022,6 +2076,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
               lastBufferedEnd = end;
               hasMediaData = true;
               lastProgressAt = Date.now();
+              clearDeferredDirectFail();
             }
           }
         } catch {}
@@ -2057,25 +2112,18 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
             const elapsed = now - startedAt;
             const idleMs = now - lastProgressAt;
 
-            if (!hasMediaData) {
-              if (!directStartupRetried && elapsed >= 4500) {
-                directStartupRetried = true;
-                webDirectRetryAttemptedRef.current = true;
-                try {
-                  video.src = activeStreamUrl || rawActiveStreamUrl;
-                  video.load();
-                  bindDirectFrameCallback();
-                  video.play().catch(() => {});
-                } catch (e) {}
-              } else if (elapsed >= 8500) {
-                reportDirectFailure();
-              }
+            if (elapsed < MIN_WEB_DIRECT_NO_SIGNAL_MS) {
               return;
             }
 
-            if (idleMs >= 8000 && video.readyState < 2) {
+            if (!hasMediaData) {
               reportDirectFailure();
-            } else if (elapsed >= 22000) {
+              return;
+            }
+
+            if (idleMs >= 10000 && video.readyState < 2) {
+              reportDirectFailure();
+            } else if (elapsed >= WEB_DIRECT_MAX_CEILING_MS) {
               reportDirectFailure();
             }
           }, 500);
@@ -2260,8 +2308,17 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
       }
     };
 
+    let deferredDirectErrorTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearDeferredDirectErrorTimer = () => {
+      if (deferredDirectErrorTimer) {
+        clearTimeout(deferredDirectErrorTimer);
+        deferredDirectErrorTimer = null;
+      }
+    };
+
     const handlePlaying = () => {
       if (!activeStreamUrl) return;
+      clearDeferredDirectErrorTimer();
       webFatalReadyRef.current = false;
       setPlaybackFailed(prev => (prev ? false : prev));
       updateResolutionMeta();
@@ -2278,6 +2335,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
     };
 
     const handleCanPlay = () => {
+      clearDeferredDirectErrorTimer();
       updateResolutionMeta();
       applyPendingSeek();
       if (
@@ -2311,16 +2369,40 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
         return;
       }
 
-      // For Live streams, allow one direct retry before showing NO SIGNAL
-      if (isLive && !webDirectRetryAttemptedRef.current && !webFatalReadyRef.current) {
-        webDirectRetryAttemptedRef.current = true;
-        try {
-          video.src = video.getAttribute('src') || activeStreamUrl;
-          video.load();
-          if (shouldAutoPlayRef.current && !waitingForPromptRef.current) {
-            video.play().catch(() => {});
-          }
-        } catch {}
+      // For Live streams, defer failure until >= 19.5s have elapsed and allow one calm retry if early
+      const elapsedLiveMs = isLive && webLiveAttemptStartedAtRef.current > 0
+        ? Math.max(0, Date.now() - webLiveAttemptStartedAtRef.current)
+        : 19500;
+
+      if (isLive && elapsedLiveMs < 19500) {
+        if (!webDirectRetryAttemptedRef.current && !webFatalReadyRef.current && (19500 - elapsedLiveMs) >= 4500) {
+          webDirectRetryAttemptedRef.current = true;
+          clearDeferredDirectErrorTimer();
+          deferredDirectErrorTimer = setTimeout(() => {
+            deferredDirectErrorTimer = null;
+            if (video.readyState >= 2 || video.currentTime > 0) return;
+            try {
+              video.src = video.getAttribute('src') || activeStreamUrl;
+              video.load();
+              if (shouldAutoPlayRef.current && !waitingForPromptRef.current) {
+                video.play().catch(() => {});
+              }
+            } catch {}
+          }, 3500);
+          return;
+        }
+        if (!deferredDirectErrorTimer) {
+          deferredDirectErrorTimer = setTimeout(() => {
+            deferredDirectErrorTimer = null;
+            if (video.readyState >= 2 && video.currentTime > 0) return;
+            const failKey = `${vodId}__${resolvedEpisodeIndex}__${activeStreamUrl}`;
+            if (failedPlaybackKeyRef.current !== failKey) {
+              failedPlaybackKeyRef.current = failKey;
+              setPlaybackFailed(true);
+              onPlaybackFailedRef.current?.(activeVodRef.current);
+            }
+          }, Math.max(250, 19500 - elapsedLiveMs));
+        }
         return;
       }
 
@@ -2344,6 +2426,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
     video.addEventListener('error', handleVideoError);
 
     return () => {
+      clearDeferredDirectErrorTimer();
       video.removeEventListener('resize', updateResolutionMeta);
       video.removeEventListener('loadedmetadata', handleLoadedMetaData);
       video.removeEventListener('loadeddata', handleLoadedData);

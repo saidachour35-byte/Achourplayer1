@@ -119,11 +119,13 @@ public class AchourNativePlayerView extends FrameLayout {
     private static final int MAX_DIAG_EVENTS = 60;
     private static final int TS_SEARCH_BYTES = 1024 * 188;
     private static final int LIVE_TS_SEARCH_BYTES = 256 * 188;
-    private static final long LIVE_STARTUP_STAGE1_MS = 6500L;
-    private static final long LIVE_STARTUP_STAGE2_MS = 6500L;
-    private static final long LIVE_STARTUP_PROGRESS_EXTEND_MS = 3000L;
-    private static final long LIVE_STARTUP_MAX_CEILING_MS = 28000L;
-    private static final int MAX_STARTUP_AUTO_RECOVERIES = 2;
+    private static final long MIN_LIVE_NO_SIGNAL_MS = 19500L;
+    private static final long LIVE_STARTUP_STAGE1_MS = 12000L;
+    private static final long LIVE_STARTUP_STAGE2_MS = 8500L;
+    private static final long LIVE_STARTUP_PROGRESS_EXTEND_MS = 3500L;
+    private static final long LIVE_STARTUP_PROGRESS_STALL_MS = 10000L;
+    private static final long LIVE_STARTUP_MAX_CEILING_MS = 38000L;
+    private static final int MAX_STARTUP_AUTO_RECOVERIES = 1;
     private static final long[] BACKGROUND_RETRY_DELAYS_MS = {4000L, 8000L, 15000L, 25000L};
 
     private static final class TrackedCall {
@@ -235,6 +237,9 @@ public class AchourNativePlayerView extends FrameLayout {
     private volatile long cachedTotalBufferedMs = 0L;
     private volatile boolean pausedByUser = false;
     private volatile boolean isStartupRecovering = false;
+    private volatile boolean deferredErrorRetryDone = false;
+    private int deferredFailureTargetGeneration = -1;
+    private String deferredFailureReason = "";
     private volatile boolean backgroundAutoRetryActive = false;
     private volatile int autoRetryAttemptCount = 0;
     private int autoRetryGeneration = -1;
@@ -363,33 +368,49 @@ public class AchourNativePlayerView extends FrameLayout {
                     true
             );
 
-            // 1. Slow working channel protection: if HTTP/bytes/buffer/tracks arrived recently, let it prepare without restarting
-            if (hasAnyProgress && sinceProgressMs < 6000L && totalElapsedMs < LIVE_STARTUP_MAX_CEILING_MS) {
+            // 1. Slow working channel protection: if HTTP/bytes/buffer/tracks arrived recently, let it prepare without interrupting
+            if (hasAnyProgress && sinceProgressMs < LIVE_STARTUP_PROGRESS_STALL_MS && totalElapsedMs < LIVE_STARTUP_MAX_CEILING_MS) {
                 mainHandler.postDelayed(this, LIVE_STARTUP_PROGRESS_EXTEND_MS);
                 return;
             }
 
             // 2. If progress was once seen but has now genuinely stalled or hit slow-stream ceiling without READY/playing
             if (hasAnyProgress && (totalElapsedMs >= LIVE_STARTUP_MAX_CEILING_MS
-                    || (sinceProgressMs >= 7000L && startupRecoveryCount >= 1))) {
+                    || (sinceProgressMs >= LIVE_STARTUP_PROGRESS_STALL_MS && startupRecoveryCount >= 1))) {
+                if (totalElapsedMs < MIN_LIVE_NO_SIGNAL_MS) {
+                    mainHandler.postDelayed(this, Math.max(500L, MIN_LIVE_NO_SIGNAL_MS - totalElapsedMs));
+                    return;
+                }
                 declareTerminalPlaybackFailure("STARTUP_PROGRESS_STALLED");
                 return;
             }
 
-            // 3. No progress at all: check terminal HTTP first, or fail cleanly after recovery attempt
+            // 3. No progress at all: check terminal HTTP first, or fail cleanly after recovery attempt + 19.5s floor
             if (!hasAnyProgress) {
                 int observedHttp = cachedLastHttpStatus > 0 ? cachedLastHttpStatus : streamProbeTracker.lastHttpStatus;
                 if (isTerminalStartupHttpStatus(observedHttp) && (triedFallbackFormat || observedHttp != 404)) {
+                    if (totalElapsedMs < MIN_LIVE_NO_SIGNAL_MS) {
+                        mainHandler.postDelayed(this, Math.max(500L, MIN_LIVE_NO_SIGNAL_MS - totalElapsedMs));
+                        return;
+                    }
                     declareTerminalPlaybackFailure("STARTUP_HTTP_" + observedHttp);
                     return;
                 }
-                if (startupRecoveryCount >= 1) {
+                if (startupRecoveryCount >= MAX_STARTUP_AUTO_RECOVERIES) {
+                    if (totalElapsedMs < MIN_LIVE_NO_SIGNAL_MS) {
+                        mainHandler.postDelayed(this, Math.max(500L, MIN_LIVE_NO_SIGNAL_MS - totalElapsedMs));
+                        return;
+                    }
                     declareTerminalPlaybackFailure("STARTUP_NO_PROGRESS");
                     return;
                 }
             }
 
             if (startupRecoveryCount >= MAX_STARTUP_AUTO_RECOVERIES) {
+                if (totalElapsedMs < MIN_LIVE_NO_SIGNAL_MS) {
+                    mainHandler.postDelayed(this, Math.max(500L, MIN_LIVE_NO_SIGNAL_MS - totalElapsedMs));
+                    return;
+                }
                 declareTerminalPlaybackFailure("STARTUP_WATCHDOG_EXHAUSTED");
                 return;
             }
@@ -410,53 +431,140 @@ public class AchourNativePlayerView extends FrameLayout {
                 return;
             }
 
-            if (startupRecoveryCount == 0) {
-                startupRecoveryCount++;
-                if (!triedFallbackFormat
-                        && (streamProbeTracker.lastHttpStatus == 0 || streamProbeTracker.lastHttpStatus >= 400)) {
-                    String altUrl = AchourStreamUtils.buildAlternateStreamUrl(currentUrl);
-                    if (altUrl != null) {
-                        triedFallbackFormat = true;
-                        forcedStreamKind = AchourStreamUtils.KIND_AUTO;
-                        recordDiag("STARTUP_ALT_FORMAT_FAST", "altTarget=" + AchourStreamUtils.redactUrlForLog(altUrl), true);
-                        setMediaInternal(altUrl, currentOptionsJson, true);
-                        return;
-                    }
-                }
-                if (!compatTsMode
-                        && streamProbeTracker.lastHttpStatus >= 200
-                        && streamProbeTracker.lastHttpStatus < 400) {
-                    compatTsMode = true;
-                    rememberCompatTsForCurrentChannel();
-                    recordDiag("STARTUP_COMPAT_TS", "attempt=" + startupRecoveryCount + " mode=" + activeStreamKind, true);
-                    setMediaInternal(currentUrl, currentOptionsJson, true);
-                    return;
-                }
-                recordDiag(
-                        "STARTUP_RECONNECT",
-                        "attempt=" + startupRecoveryCount + " mode=" + activeStreamKind,
-                        true
-                );
-                setMediaInternal(currentUrl, currentOptionsJson, true);
+            // Never interrupt a live channel that already received HTTP 2xx/bytes/tracks; keep waiting calmly
+            if (hasAnyProgress) {
+                mainHandler.postDelayed(this, LIVE_STARTUP_PROGRESS_EXTEND_MS);
                 return;
             }
 
             startupRecoveryCount++;
-            if (!triedFallbackFormat) {
+            if (!triedFallbackFormat
+                    && (streamProbeTracker.lastHttpStatus == 0 || streamProbeTracker.lastHttpStatus >= 400)) {
                 String altUrl = AchourStreamUtils.buildAlternateStreamUrl(currentUrl);
                 if (altUrl != null) {
                     triedFallbackFormat = true;
                     forcedStreamKind = AchourStreamUtils.KIND_AUTO;
-                    recordDiag("STARTUP_ALT_FORMAT", "altTarget=" + AchourStreamUtils.redactUrlForLog(altUrl), true);
+                    recordDiag("STARTUP_ALT_FORMAT_FAST", "altTarget=" + AchourStreamUtils.redactUrlForLog(altUrl), true);
                     setMediaInternal(altUrl, currentOptionsJson, true);
                     return;
                 }
             }
-
-            recordDiag("STARTUP_RECONNECT", "attempt=" + startupRecoveryCount + " final", true);
+            if (!compatTsMode
+                    && streamProbeTracker.lastHttpStatus >= 200
+                    && streamProbeTracker.lastHttpStatus < 400) {
+                compatTsMode = true;
+                rememberCompatTsForCurrentChannel();
+                recordDiag("STARTUP_COMPAT_TS", "attempt=" + startupRecoveryCount + " mode=" + activeStreamKind, true);
+                setMediaInternal(currentUrl, currentOptionsJson, true);
+                return;
+            }
+            recordDiag(
+                    "STARTUP_RECONNECT",
+                    "attempt=" + startupRecoveryCount + " mode=" + activeStreamKind,
+                    true
+            );
             setMediaInternal(currentUrl, currentOptionsJson, true);
         }
     };
+
+    private final Runnable deferredErrorRetryRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!currentIsLive || isMultiSlot || pausedByUser || hasReachedReadyForCurrentMedia) {
+                return;
+            }
+            if (deferredFailureTargetGeneration != playbackGeneration) {
+                return;
+            }
+            if (currentUrl == null || currentUrl.isEmpty()) {
+                return;
+            }
+            setMediaInternal(currentUrl, currentOptionsJson, true);
+        }
+    };
+
+    private final Runnable deferredStartupFailureRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!currentIsLive || isMultiSlot || pausedByUser || hasReachedReadyForCurrentMedia) {
+                return;
+            }
+            if (deferredFailureTargetGeneration != playbackGeneration) {
+                return;
+            }
+            long now = System.currentTimeMillis();
+            long elapsedMs = startupAttemptStartedAtMs > 0L
+                    ? Math.max(0L, now - startupAttemptStartedAtMs)
+                    : MIN_LIVE_NO_SIGNAL_MS;
+            if (elapsedMs < MIN_LIVE_NO_SIGNAL_MS) {
+                mainHandler.postDelayed(this, Math.max(250L, MIN_LIVE_NO_SIGNAL_MS - elapsedMs));
+                return;
+            }
+            declareTerminalPlaybackFailure(
+                    deferredFailureReason != null && !deferredFailureReason.isEmpty()
+                            ? deferredFailureReason
+                            : "STARTUP_DEFERRED_FAILURE"
+            );
+        }
+    };
+
+    private void handleLiveStartupErrorOrDefer(String failureReason, boolean isHardHttpRejection) {
+        if (!currentIsLive || isMultiSlot || hasReachedReadyForCurrentMedia || backgroundAutoRetryActive) {
+            declareTerminalPlaybackFailure(failureReason);
+            return;
+        }
+        long now = System.currentTimeMillis();
+        long elapsedMs = startupAttemptStartedAtMs > 0L
+                ? Math.max(0L, now - startupAttemptStartedAtMs)
+                : MIN_LIVE_NO_SIGNAL_MS;
+        if (elapsedMs >= MIN_LIVE_NO_SIGNAL_MS) {
+            declareTerminalPlaybackFailure(failureReason);
+            return;
+        }
+
+        long remainingToFloorMs = Math.max(500L, MIN_LIVE_NO_SIGNAL_MS - elapsedMs);
+        isStartupRecovering = true;
+        cachedHasError = false;
+        cachedIsPlaying = false;
+        cachedPlaybackState = "BUFFERING";
+
+        if (player != null) {
+            try {
+                player.setPlayWhenReady(false);
+                if (player.getPlaybackState() != Player.STATE_IDLE) {
+                    player.stop();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        mainHandler.removeCallbacks(deferredErrorRetryRunnable);
+        mainHandler.removeCallbacks(deferredStartupFailureRunnable);
+        deferredFailureTargetGeneration = playbackGeneration;
+        deferredFailureReason = failureReason != null ? failureReason : "";
+
+        if (!isHardHttpRejection
+                && !deferredErrorRetryDone
+                && remainingToFloorMs >= 4500L
+                && currentUrl != null
+                && !currentUrl.isEmpty()) {
+            deferredErrorRetryDone = true;
+            recordDiag(
+                    "DEFERRED_STARTUP_RETRY",
+                    "reason=" + deferredFailureReason + " delayMs=3500 elapsedMs=" + elapsedMs,
+                    true
+            );
+            mainHandler.postDelayed(deferredErrorRetryRunnable, 3500L);
+            return;
+        }
+
+        recordDiag(
+                "DEFERRED_STARTUP_FAILURE",
+                "reason=" + deferredFailureReason + " waitMs=" + remainingToFloorMs + " elapsedMs=" + elapsedMs,
+                true
+        );
+        mainHandler.postDelayed(deferredStartupFailureRunnable, remainingToFloorMs);
+    }
 
     private static boolean isTerminalStartupHttpStatus(int status) {
         return status == 400
@@ -520,6 +628,10 @@ public class AchourNativePlayerView extends FrameLayout {
         recordDiag("TERMINAL_FAILURE", reason != null ? reason : "UNKNOWN", true);
         mainHandler.removeCallbacks(retryRunnable);
         mainHandler.removeCallbacks(liveStartupWatchdog);
+        mainHandler.removeCallbacks(deferredErrorRetryRunnable);
+        mainHandler.removeCallbacks(deferredStartupFailureRunnable);
+        deferredFailureTargetGeneration = -1;
+        deferredFailureReason = "";
         mainHandler.removeCallbacks(silentAudioCheckRunnable);
         mainHandler.removeCallbacks(pendingFreezeCompatSwitchRunnable);
         mainHandler.removeCallbacks(pendingFreezeReprepareRunnable);
@@ -1063,7 +1175,7 @@ public class AchourNativePlayerView extends FrameLayout {
                     return;
                 }
                 if (isVideoCodecFailure) {
-                    declareTerminalPlaybackFailure("HEVC_VIDEO_CODEC_FAILURE");
+                    handleLiveStartupErrorOrDefer("HEVC_VIDEO_CODEC_FAILURE", false);
                     return;
                 }
             }
@@ -1074,7 +1186,7 @@ public class AchourNativePlayerView extends FrameLayout {
         } else {
             boolean isVideoCodecFailure = reason != null && reason.startsWith("VIDEO_CODEC_ERROR");
             if (isVideoCodecFailure || totalRenderedVideoFrames == 0L) {
-                declareTerminalPlaybackFailure("VIDEO_FREEZE_EXHAUSTED: " + reason);
+                handleLiveStartupErrorOrDefer("VIDEO_FREEZE_EXHAUSTED: " + reason, false);
             } else {
                 videoFreezeRecoveryInProgress = false;
             }
@@ -1296,7 +1408,7 @@ public class AchourNativePlayerView extends FrameLayout {
         }
         synchronized (AchourNativePlayerView.class) {
             if (sharedOkHttpClient == null) {
-                sharedOkHttpClient = createUnsafeOkHttpClient(15, 6, 12, 64, 16);
+                sharedOkHttpClient = createUnsafeOkHttpClient(18, 12, 12, 64, 16);
             }
             return sharedOkHttpClient;
         }
@@ -1710,10 +1822,10 @@ public class AchourNativePlayerView extends FrameLayout {
                                     return C.TIME_UNSET;
                                 }
                             }
-                            if (loadErrorInfo.errorCount > 1) {
+                            if (loadErrorInfo.errorCount > 2) {
                                 return C.TIME_UNSET;
                             }
-                            return 500L;
+                            return loadErrorInfo.errorCount == 1 ? 700L : 1400L;
                         }
                         return super.getRetryDelayMsFor(loadErrorInfo);
                     }
@@ -1721,7 +1833,7 @@ public class AchourNativePlayerView extends FrameLayout {
                     @Override
                     public int getMinimumLoadableRetryCount(int dataType) {
                         if (currentIsLive && !isMultiSlot && !hasReachedReadyForCurrentMedia) {
-                            return 1;
+                            return 2;
                         }
                         return super.getMinimumLoadableRetryCount(dataType);
                     }
@@ -2459,11 +2571,11 @@ public class AchourNativePlayerView extends FrameLayout {
                     }
                 }
 
-                // For explicit HTTP auth/policy errors (401/403/410/451) before READY, declare terminal failure immediately
+                // For explicit HTTP auth/policy errors (400/401/403/410/451) before READY, defer NO SIGNAL until >= 19.5s on Live without retry spam
                 if (!hasReachedReadyForCurrentMedia
                         && isTerminalStartupHttpStatus(cachedLastHttpStatus)
                         && cachedLastHttpStatus != 404) {
-                    declareTerminalPlaybackFailure("STARTUP_HTTP_" + cachedLastHttpStatus);
+                    handleLiveStartupErrorOrDefer("STARTUP_HTTP_" + cachedLastHttpStatus, true);
                     return;
                 }
 
@@ -2479,11 +2591,11 @@ public class AchourNativePlayerView extends FrameLayout {
                 }
 
                 if (!hasReachedReadyForCurrentMedia) {
-                    if (isTerminalStartupHttpStatus(cachedLastHttpStatus)) {
-                        declareTerminalPlaybackFailure("STARTUP_HTTP_" + cachedLastHttpStatus);
-                    } else {
-                        declareTerminalPlaybackFailure("STARTUP_PLAYER_ERROR_" + diag.errorCodeName);
-                    }
+                    boolean hardHttp = isTerminalStartupHttpStatus(cachedLastHttpStatus);
+                    String reason = hardHttp
+                            ? ("STARTUP_HTTP_" + cachedLastHttpStatus)
+                            : ("STARTUP_PLAYER_ERROR_" + diag.errorCodeName);
+                    handleLiveStartupErrorOrDefer(reason, hardHttp);
                     return;
                 }
 
@@ -2502,6 +2614,8 @@ public class AchourNativePlayerView extends FrameLayout {
                 if ((playbackState == Player.STATE_IDLE || backgroundAutoRetryActive) && cachedHasError && playbackState != Player.STATE_READY) {
                     cachedPlaybackState = "ERROR";
                     cachedIsPlaying = false;
+                } else if (isStartupRecovering && !hasReachedReadyForCurrentMedia && playbackState == Player.STATE_IDLE && !cachedHasError) {
+                    cachedPlaybackState = "BUFFERING";
                 } else {
                     cachedPlaybackState = stateToName(playbackState);
                 }
@@ -2509,9 +2623,14 @@ public class AchourNativePlayerView extends FrameLayout {
                 if (playbackState == Player.STATE_READY) {
                     hasReachedReadyForCurrentMedia = true;
                     isStartupRecovering = false;
+                    deferredErrorRetryDone = false;
+                    deferredFailureTargetGeneration = -1;
+                    deferredFailureReason = "";
                     backgroundAutoRetryActive = false;
                     autoRetryAttemptCount = 0;
                     autoRetryGeneration = -1;
+                    mainHandler.removeCallbacks(deferredErrorRetryRunnable);
+                    mainHandler.removeCallbacks(deferredStartupFailureRunnable);
                     mainHandler.removeCallbacks(liveAutoRetryRunnable);
                     if (readyEpochMs == 0L) {
                         readyEpochMs = System.currentTimeMillis();
@@ -2543,9 +2662,7 @@ public class AchourNativePlayerView extends FrameLayout {
                     refreshPositionSnapshot();
 
                     if (currentIsLive && !isMultiSlot && !hasReachedReadyForCurrentMedia) {
-                        cachedPlaybackState = "ERROR";
-                        cachedHasError = true;
-                        scheduleBackgroundAutoRetryIfNeeded();
+                        handleLiveStartupErrorOrDefer("STARTUP_ENDED_EMPTY", false);
                     }
                 }
             }
@@ -2555,9 +2672,14 @@ public class AchourNativePlayerView extends FrameLayout {
                 if (isPlaying) {
                     hasReachedReadyForCurrentMedia = true;
                     isStartupRecovering = false;
+                    deferredErrorRetryDone = false;
+                    deferredFailureTargetGeneration = -1;
+                    deferredFailureReason = "";
                     backgroundAutoRetryActive = false;
                     autoRetryAttemptCount = 0;
                     autoRetryGeneration = -1;
+                    mainHandler.removeCallbacks(deferredErrorRetryRunnable);
+                    mainHandler.removeCallbacks(deferredStartupFailureRunnable);
                     mainHandler.removeCallbacks(liveAutoRetryRunnable);
                     cachedHasError = false;
                     cachedPlaybackState = "READY";
@@ -2799,9 +2921,14 @@ public class AchourNativePlayerView extends FrameLayout {
         currentRequestId = extractRequestIdFromOptions(optionsJson);
         pausedByUser = false;
         isStartupRecovering = false;
+        deferredErrorRetryDone = false;
+        deferredFailureTargetGeneration = -1;
+        deferredFailureReason = "";
         backgroundAutoRetryActive = false;
         autoRetryAttemptCount = 0;
         autoRetryGeneration = -1;
+        mainHandler.removeCallbacks(deferredErrorRetryRunnable);
+        mainHandler.removeCallbacks(deferredStartupFailureRunnable);
         mainHandler.removeCallbacks(liveAutoRetryRunnable);
         if (url == null || url.trim().isEmpty()) {
             originalRequestedUrl = "";
@@ -2856,10 +2983,15 @@ public class AchourNativePlayerView extends FrameLayout {
         boolean previousWasReady = hasReachedReadyForCurrentMedia;
         boolean hadPreviousError = cachedHasError || (player != null && player.getPlayerError() != null);
         playbackGeneration++;
+        deferredFailureTargetGeneration = -1;
+        deferredFailureReason = "";
+        mainHandler.removeCallbacks(deferredErrorRetryRunnable);
+        mainHandler.removeCallbacks(deferredStartupFailureRunnable);
         if (!isFallbackAttempt) {
             currentRequestId = extractRequestIdFromOptions(optionsJson);
             pausedByUser = false;
             isStartupRecovering = false;
+            deferredErrorRetryDone = false;
             backgroundAutoRetryActive = false;
             autoRetryAttemptCount = 0;
             autoRetryGeneration = -1;
@@ -2870,6 +3002,7 @@ public class AchourNativePlayerView extends FrameLayout {
         } else {
             isStartupRecovering = true;
             if (backgroundAutoRetryActive) {
+                deferredErrorRetryDone = false;
                 startupAttemptStartedAtMs = System.currentTimeMillis();
                 lastStartupProgressAtMs = 0L;
                 lastStartupByteAtMs = 0L;
@@ -3848,6 +3981,10 @@ public class AchourNativePlayerView extends FrameLayout {
                     Math.max(lastStartupProgressAtMs, lastStartupByteAtMs),
                     streamProbeTracker.lastHttp2xxAtMs
             );
+            long startupElapsed = startupAttemptStartedAtMs > 0L
+                    ? Math.max(0L, System.currentTimeMillis() - startupAttemptStartedAtMs)
+                    : 0L;
+            obj.put("startupElapsedMs", startupElapsed);
             obj.put("lastProgressAgeMs", refProg > 0L ? Math.max(0L, System.currentTimeMillis() - refProg) : -1L);
             return obj.toString();
         } catch (Exception ignored) {
@@ -3859,6 +3996,8 @@ public class AchourNativePlayerView extends FrameLayout {
         playbackGeneration++;
         mainHandler.removeCallbacks(retryRunnable);
         mainHandler.removeCallbacks(liveStartupWatchdog);
+        mainHandler.removeCallbacks(deferredErrorRetryRunnable);
+        mainHandler.removeCallbacks(deferredStartupFailureRunnable);
         mainHandler.removeCallbacks(silentAudioCheckRunnable);
         mainHandler.removeCallbacks(pendingFreezeCompatSwitchRunnable);
         mainHandler.removeCallbacks(pendingFreezeReprepareRunnable);
@@ -3886,6 +4025,9 @@ public class AchourNativePlayerView extends FrameLayout {
         cachedTotalBufferedMs = 0L;
         pausedByUser = false;
         isStartupRecovering = false;
+        deferredErrorRetryDone = false;
+        deferredFailureTargetGeneration = -1;
+        deferredFailureReason = "";
         backgroundAutoRetryActive = false;
         autoRetryAttemptCount = 0;
         autoRetryGeneration = -1;
@@ -3962,11 +4104,16 @@ public class AchourNativePlayerView extends FrameLayout {
         playbackGeneration++;
         pausedByUser = false;
         isStartupRecovering = false;
+        deferredErrorRetryDone = false;
+        deferredFailureTargetGeneration = -1;
+        deferredFailureReason = "";
         backgroundAutoRetryActive = false;
         autoRetryAttemptCount = 0;
         autoRetryGeneration = -1;
         mainHandler.removeCallbacks(retryRunnable);
         mainHandler.removeCallbacks(liveStartupWatchdog);
+        mainHandler.removeCallbacks(deferredErrorRetryRunnable);
+        mainHandler.removeCallbacks(deferredStartupFailureRunnable);
         mainHandler.removeCallbacks(silentAudioCheckRunnable);
         mainHandler.removeCallbacks(pendingFreezeCompatSwitchRunnable);
         mainHandler.removeCallbacks(pendingFreezeReprepareRunnable);
