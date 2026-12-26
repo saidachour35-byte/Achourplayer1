@@ -430,7 +430,7 @@ const VirtualizedCategoryList = React.forwardRef<VirtualizedCategoryListHandle, 
       });
       return () => cancelAnimationFrame(raf);
     }
-  }, [startIdx, endIdx, categories.length, focusDomCategoryByIndex]);
+  }, [startIdx, endIdx, categories, focusDomCategoryByIndex]);
 
   const handleScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
     const nextTop = e.currentTarget.scrollTop;
@@ -455,7 +455,7 @@ const VirtualizedCategoryList = React.forwardRef<VirtualizedCategoryListHandle, 
     if (!cat) continue;
     visibleSlice.push(
       <div
-        key={`${cat.category_id}-${i}`}
+        key={cat.category_id}
         style={{
           position: 'absolute',
           top: `${CAT_TOP_INSET + i * CAT_ROW_HEIGHT}px`,
@@ -3083,6 +3083,46 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
 
   const [showEpgTimeline, setShowEpgTimeline] = useState(false);
   const [reorderTarget, setReorderTarget] = useState<{ type: 'category' | 'channel', id: string, index: number, name: string, channel?: ParsedChannel } | null>(null);
+  const lastReorderTargetRef = useRef<{ type: 'category' | 'channel'; id: string } | null>(null);
+  const pendingReorderRestoreRef = useRef<{ type: 'category' | 'channel'; id: string } | null>(null);
+
+  if (reorderTarget) {
+    lastReorderTargetRef.current = { type: reorderTarget.type, id: reorderTarget.id };
+    pendingReorderRestoreRef.current = null;
+  }
+
+  const restoreFocusAfterReorder = useCallback((targetOverride?: { type: 'category' | 'channel'; id: string } | null) => {
+    const target = targetOverride ?? pendingReorderRestoreRef.current ?? lastReorderTargetRef.current;
+    if (!target) return;
+    if (target.type === 'category') {
+      const catsList = visibleCategoriesRef.current || [];
+      if (catsList.length === 0) return;
+      const visIdx = catsList.findIndex(c => c.category_id === target.id);
+      const fallbackIdx = Math.max(0, Math.min(catsList.length - 1, tvFocusedCatIndex.current || 0));
+      const resolvedIdx = visIdx >= 0 ? visIdx : fallbackIdx;
+      tvFocusedPane.current = 'categories';
+      tvFocusedCatIndex.current = resolvedIdx;
+      focusCategoryAtIdx(resolvedIdx);
+    } else {
+      const list = filteredChannelsRef.current || [];
+      if (list.length === 0) return;
+      const chIdx = list.findIndex(c => c.stream_id === target.id);
+      const fallbackIdx = Math.max(0, Math.min(list.length - 1, tvFocusedChannelIndex.current || 0));
+      const resolvedIdx = chIdx >= 0 ? chIdx : fallbackIdx;
+      tvFocusedPane.current = 'channels';
+      tvFocusedChannelIndex.current = resolvedIdx;
+      focusChannelAtIdx(resolvedIdx);
+    }
+  }, [focusCategoryAtIdx, focusChannelAtIdx]);
+
+  const closeReorderModal = useCallback((explicitTarget?: { type: 'category' | 'channel'; id: string } | null) => {
+    const target = explicitTarget ?? lastReorderTargetRef.current;
+    if (target) {
+      pendingReorderRestoreRef.current = { type: target.type, id: target.id };
+      tvFocusedPane.current = target.type === 'category' ? 'categories' : 'channels';
+    }
+    setReorderTarget(null);
+  }, []);
   const prevReorderTargetIdRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -3121,7 +3161,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
       if (showPinModal) { setShowPinModal(false); return true; }
       if (showRemoteHelp) { setShowRemoteHelp(false); return true; }
       if (showOverlayChannelDrawer) { setShowOverlayChannelDrawer(false); return true; }
-      if (reorderTarget) { setReorderTarget(null); return true; }
+      if (reorderTarget) { closeReorderModal(reorderTarget); return true; }
       if (showMultiViewMenu) { setShowMultiViewMenu(false); return true; }
       if (multiViewFullscreenSlot !== null) {
         const slot = multiViewFullscreenSlot;
@@ -3206,7 +3246,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
 
     return unregister;
   }, [
-    externalLaunchModal, historyResumeModal, confirmClearHistoryModal, showOcr, showPinModal, showRemoteHelp, showOverlayChannelDrawer, reorderTarget,
+    externalLaunchModal, historyResumeModal, confirmClearHistoryModal, showOcr, showPinModal, showRemoteHelp, showOverlayChannelDrawer, reorderTarget, closeReorderModal,
     showMultiViewMenu, multiViewActive, multiViewFullSplit, setMultiViewFullSplitPersist, multiViewFullscreenSlot, multiViewPickingSlot, selectedSlotIndex, movieDetailsModal, showEpgGrid, showEpgTimeline, showAudioMenu,
     showSubMenu, showQualityMenu, isFullscreen, activeVodPlayer, mediaType, onBack
   ]);
@@ -4727,12 +4767,6 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
         try {
           localStorage.setItem(`achour_category_orders_${mediaType}`, JSON.stringify(newOrderIds));
         } catch (e) {}
-        if (closeModal) {
-          setTimeout(() => {
-            const visIdx = visibleCategoriesRef.current.findIndex(c => c.category_id === id);
-            if (visIdx !== -1) focusCategoryAtIdx(visIdx);
-          }, 40);
-        }
         return [...favEntries, ...copy];
       });
     } else {
@@ -4831,7 +4865,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
     }
 
     if (closeModal) {
-      setReorderTarget(null);
+      closeReorderModal({ type, id });
     } else {
       setReorderTarget(prev => prev ? { ...prev, index: toPosNum - 1 } : null);
     }
@@ -5339,11 +5373,17 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
     } catch (err) {}
   };
 
-  // Initial focus setup for categories pane when LivePlayer mounts cleanly (or restore channel focus on fullscreen exit)
+  // Initial focus setup & deterministic focus restoration after modals (incl. category/channel reorder)
   useEffect(() => {
     if (!loading && categories.length > 0 && !isFullscreen && !activeVodPlayer && !movieDetailsModal && !reorderTarget && !externalLaunchModal) {
       const rafId = requestAnimationFrame(() => {
-        if (!getCurrentTVFocus()) {
+        const pendingReorder = pendingReorderRestoreRef.current;
+        if (pendingReorder) {
+          restoreFocusAfterReorder(pendingReorder);
+          return;
+        }
+        const curFocus = getCurrentTVFocus();
+        if (!curFocus || curFocus.closest('[data-tv-modal="reorder"]')) {
           if (tvFocusedPane.current === 'channels' || tvFocusedPane.current === 'player') {
             const targetIdx = syncFocusedChannelIdx(selectedChannelRef.current);
             tvFocusedPane.current = 'channels';
@@ -5356,7 +5396,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
       });
       return () => cancelAnimationFrame(rafId);
     }
-  }, [loading, categories.length, isFullscreen, activeVodPlayer, movieDetailsModal, reorderTarget, externalLaunchModal, focusCategoryAtIdx, focusChannelAtIdx, syncFocusedChannelIdx]);
+  }, [loading, categories.length, isFullscreen, activeVodPlayer, movieDetailsModal, reorderTarget, externalLaunchModal, focusCategoryAtIdx, focusChannelAtIdx, syncFocusedChannelIdx, restoreFocusAfterReorder]);
 
   useEffect(() => {
     const update = async () => {
@@ -5424,6 +5464,8 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
       || curList.find((c) => String(c.stream_id) === String(channelId))
       || channels.find((c) => String(c.stream_id) === String(channelId));
     if (!targetCh) {
+      pendingReorderRestoreRef.current = null;
+      lastReorderTargetRef.current = null;
       setReorderTarget(null);
       return;
     }
@@ -5436,6 +5478,8 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
     hideSingleChannel(targetCh, plId, plType);
     const nextKeys = getHiddenChannelKeySet(plId);
     setHiddenChannelKeys(nextKeys);
+    pendingReorderRestoreRef.current = null;
+    lastReorderTargetRef.current = null;
     setReorderTarget(null);
 
     const remainingList = curList.filter((c) => !isSingleChannelHidden(c, nextKeys, plId, plType));
@@ -5529,6 +5573,16 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
   }, [categories, hiddenSet, favorites.length, mediaType, settings.language, watchHistoryCount]);
 
   visibleCategoriesRef.current = visibleCategories;
+
+  useEffect(() => {
+    if (reorderTarget?.type === 'category') {
+      const visIdx = visibleCategories.findIndex(c => c.category_id === reorderTarget.id);
+      if (visIdx >= 0) {
+        tvFocusedPane.current = 'categories';
+        tvFocusedCatIndex.current = visIdx;
+      }
+    }
+  }, [reorderTarget, visibleCategories]);
 
   // Ensure Live TV immediately selects the first real category if selectedCategory was '__all__'
   useEffect(() => {
@@ -6998,6 +7052,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
           mediaType="live"
           isPreview={!isFullscreen}
           containerId={isFullscreen ? undefined : "live-preview-container"}
+          activePlaylist={activePlaylist}
           settings={settings}
           isRtl={isRtl}
           onClose={handleLiveModalClose}
@@ -7583,7 +7638,17 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
       )}
 
       {/* Position Reorder & Channel Actions Strip Modal */}
-      <AnimatePresence>
+      <AnimatePresence
+        onExitComplete={() => {
+          const pending = pendingReorderRestoreRef.current;
+          pendingReorderRestoreRef.current = null;
+          if (!pending || reorderTarget || isFullscreen || activeVodPlayer || movieDetailsModal || externalLaunchModal) return;
+          const curFocus = getCurrentTVFocus();
+          if (!curFocus || curFocus.closest('[data-tv-modal="reorder"]')) {
+            restoreFocusAfterReorder(pending);
+          }
+        }}
+      >
         {reorderTarget && (
           <PositionEditModal
             type={reorderTarget.type}
@@ -7596,7 +7661,7 @@ export default function LivePlayer({ onBack, settings, onUpdateSettings, userId,
                 : (filteredChannelsRef.current?.length || filteredChannels.length)
             }
             language={settings.language}
-            onClose={() => setReorderTarget(null)}
+            onClose={() => closeReorderModal(reorderTarget)}
             onSave={(newPos, closeAfter = false) => moveItemToPosition(reorderTarget.type, reorderTarget.id, newPos, closeAfter)}
             onToggleFavorite={reorderTarget.type === 'channel' ? () => toggleFavorite(reorderTarget.id) : undefined}
             onHideChannel={reorderTarget.type === 'channel' ? () => handleHideChannelFromModal(reorderTarget.id, reorderTarget.channel) : undefined}

@@ -197,6 +197,7 @@ export default function PositionEditModal({
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
+      transition={{ duration: 0.08 }}
       onPointerDown={(e) => {
         backdropDownRef.current = e.target === e.currentTarget;
       }}

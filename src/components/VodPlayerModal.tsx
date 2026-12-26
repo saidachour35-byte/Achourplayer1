@@ -38,7 +38,7 @@ import { formatAppTime } from '../utils/timeFormat';
 import { formatLanguageLabel } from '../utils/mediaTracks';
 import { getPlatformUrl, isNativeApp, isMobileDevice, isTVDevice } from '../utils/platform';
 import { isFireTVDevice } from '../utils/players';
-import { createUnifiedHlsConfig, resolveUnifiedStreamUrls, buildUnifiedNativeHeaders } from '../utils/hlsConfig';
+import { createUnifiedHlsConfig, resolveUnifiedStreamUrls, buildUnifiedNativeHeaders, isOpenPublicM3uLiveStream } from '../utils/hlsConfig';
 import {
   cleanVodEntityId,
   getVodProgress,
@@ -681,12 +681,15 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
     return acquireStalkerBackgroundPause(`vod_player_${isPreview ? 'preview' : 'full'}_${mediaType || 'live'}`);
   }, [Boolean(rawActiveStreamUrl), Boolean(activeVod), isPreview, mediaType]);
 
+  const activePlaylistType = activePlaylist?.type;
+  const isPublicM3uLive = isOpenPublicM3uLiveStream(rawActiveStreamUrl, isLive, activeVod, activePlaylistType);
+
   const {
     playUrl,
     activeStreamUrl,
     isExplicitHls,
     isHls
-  } = resolveUnifiedStreamUrls(rawActiveStreamUrl, isLive, isNativeActive, activeVod);
+  } = resolveUnifiedStreamUrls(rawActiveStreamUrl, isLive, isNativeActive, activeVod, activePlaylistType);
 
   const seasonNum = currentEpisode?.season_num ?? currentEpisode?.season ?? activeVod?.season_num ?? activeVod?.season;
   const episodeNum = currentEpisode?.episode_num ?? currentEpisode?.episode ?? activeVod?.episode_num ?? activeVod?.episode;
@@ -1107,6 +1110,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
               requestId: activeNativeRequestId,
               title: displayTitle,
               isLive,
+              isPublicM3u: isPublicM3uLive || undefined,
               engine: 'exoplayer',
               autoPlay: !shouldHoldForPrompt,
               startPositionMs: startPositionSec > 0 ? Math.round(startPositionSec * 1000) : 0,
@@ -2920,7 +2924,8 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
         const native = (window as any).AchourNative;
         const rawTargetUrl = targetCh.url || targetCh.stream_url || targetCh.direct_source || '';
         if (rawTargetUrl && !isStalkerPlayableRef(rawTargetUrl)) {
-          const { activeStreamUrl: targetUrl } = resolveUnifiedStreamUrls(rawTargetUrl, true, true, targetCh);
+          const { activeStreamUrl: targetUrl } = resolveUnifiedStreamUrls(rawTargetUrl, true, true, targetCh, activePlaylist?.type);
+          const targetIsPublicM3u = isOpenPublicM3uLiveStream(rawTargetUrl, true, targetCh, activePlaylist?.type);
           const targetCleanId =
             cleanVodEntityId(targetCh?.stream_id || targetCh?.id, effectivePlaylistId) ||
             targetCh?.id ||
@@ -2937,6 +2942,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
                 requestId: zapReqId,
                 title: targetCh.title || targetCh.name || displayTitle,
                 isLive: true,
+                isPublicM3u: targetIsPublicM3u || undefined,
                 engine: 'exoplayer',
                 autoPlay: true,
                 startPositionMs: 0,
@@ -2952,7 +2958,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
       } catch {}
     }
     if (onSelectMedia) onSelectMedia(targetCh);
-  }, [isNativeActive, isLive, effectivePlaylistId, displayTitle, onSelectMedia]);
+  }, [isNativeActive, isLive, effectivePlaylistId, displayTitle, onSelectMedia, activePlaylist?.type]);
 
   const handlePrevChannel = useCallback(() => {
     const list = itemsListRef.current;

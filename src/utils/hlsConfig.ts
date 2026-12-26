@@ -48,11 +48,57 @@ export function createUnifiedHlsConfig(
   };
 }
 
+export function isLikelyXtreamLiveUrl(rawUrl: string): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const u = new URL(trimmed);
+    const path = u.pathname || '';
+    const lowerPath = path.toLowerCase();
+    const segments = path.split('/').filter(Boolean);
+    if ((lowerPath.includes('/live/') || lowerPath.includes('/movie/') || lowerPath.includes('/series/')) && segments.length >= 3) {
+      return true;
+    }
+    const q = (u.search || '').toLowerCase();
+    if (q.includes('username=') && q.includes('password=')) {
+      return true;
+    }
+    // Classic Xtream short URL format: http(s)://host:port/username/password/12345(.ts|.m3u8)
+    if (segments.length === 3 && /^\d+(\.(ts|m3u8))?$/i.test(segments[2])) {
+      return true;
+    }
+  } catch {
+    const lower = trimmed.toLowerCase();
+    if (lower.includes('/live/') || (lower.includes('username=') && lower.includes('password='))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isOpenPublicM3uLiveStream(
+  rawUrl: string,
+  isLive: boolean,
+  mediaAny?: any,
+  playlistType?: string
+): boolean {
+  if (!isLive || !rawUrl) return false;
+  if (mediaAny?.isStalker || mediaAny?.preserveExtension) return false;
+  if (playlistType === 'xtream' || playlistType === 'stalker') return false;
+  if (String(mediaAny?.userAgent || '').includes('MAG200') || mediaAny?.headers?.['X-User-Agent']) {
+    return false;
+  }
+  if (isLikelyXtreamLiveUrl(rawUrl)) return false;
+  return true;
+}
+
 export function resolveUnifiedStreamUrls(
   rawUrl: string,
   isLive: boolean,
   isNativeActive: boolean,
-  mediaAny?: any
+  mediaAny?: any,
+  playlistType?: string
 ) {
   let playUrl = rawUrl || '';
   const preserveExtension = Boolean(
@@ -63,9 +109,11 @@ export function resolveUnifiedStreamUrls(
   );
 
   if (isLive && playUrl && !preserveExtension) {
-    if (playUrl.includes('/live/') && playUrl.endsWith('.ts')) {
-      playUrl = playUrl.replace(/\.ts$/, '.m3u8');
-    } else if (playUrl.endsWith('.ts')) {
+    const shouldRewriteTsToM3u8 =
+      !isNativeActive ||
+      playlistType === 'xtream' ||
+      isLikelyXtreamLiveUrl(playUrl);
+    if (shouldRewriteTsToM3u8 && playUrl.endsWith('.ts')) {
       playUrl = playUrl.replace(/\.ts$/, '.m3u8');
     }
   }
