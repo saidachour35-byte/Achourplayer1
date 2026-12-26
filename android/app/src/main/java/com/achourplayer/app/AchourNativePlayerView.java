@@ -199,6 +199,18 @@ public class AchourNativePlayerView extends FrameLayout {
                     return size() > 128;
                 }
             };
+    private static final Map<String, String> rememberedUaByHost =
+            new LinkedHashMap<String, String>(MAX_REMEMBERED_ALT_URLS, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+                    return size() > MAX_REMEMBERED_ALT_URLS;
+                }
+            };
+    private static final String[] LIVE_FALLBACK_USER_AGENTS = new String[]{
+            "TiviMate/4.7.0 (Linux; Android 11; SHIELD Android TV)",
+            "IPTVSmartersPro/3.1.5 (Linux; Android 12)"
+    };
+    private static final String DEFAULT_ACCEPT_LANGUAGE = "en-US,en;q=0.9,ar;q=0.8";
 
     private AudioAttributes audioAttributes;
 
@@ -216,6 +228,9 @@ public class AchourNativePlayerView extends FrameLayout {
     private static final int MAX_AUDIO_FALLBACK_ATTEMPTS = 2;
     private int audioFallbackAttemptsForCurrentChannel = 0;
     private int lastEscalatedAudioStageForSession = -1;
+    private static final int MAX_VIDEO_FALLBACK_ATTEMPTS = 2;
+    private int videoFallbackAttemptsForCurrentChannel = 0;
+    private int lastEscalatedVideoStageForSession = -1;
     private boolean needsDecoderRebuildOnRetry = false;
     private int videoFallbackStage = AchourRenderersFactory.VIDEO_STAGE_HARDWARE_FIRST;
     private int builtVideoFallbackStage = AchourRenderersFactory.VIDEO_STAGE_HARDWARE_FIRST;
@@ -224,6 +239,7 @@ public class AchourNativePlayerView extends FrameLayout {
     private volatile boolean builtFfmpegAudioVerifiedForMp2 = false;
     private volatile boolean builtFfmpegAudioVerifiedForMp1 = false;
     private volatile boolean builtFfmpegVideoVerifiedForHevc = false;
+    private volatile boolean builtFfmpegVideoVerifiedForH264 = false;
     private volatile boolean builtAudioSinkPcmVerified = false;
 
     private volatile String currentRequestId = "";
@@ -235,6 +251,11 @@ public class AchourNativePlayerView extends FrameLayout {
     private boolean triedContainerSwitch = false;
     private boolean triedFallbackFormat = false;
     private boolean retriedOriginalFromRememberedAlt = false;
+    private boolean usedRememberedAlternateUrl = false;
+    private int httpUaFallbackIndex = 0;
+    private boolean currentChannelHasExplicitUa = false;
+    private boolean currentChannelUsesStalkerUa = false;
+    private String currentActiveUserAgent = "VLC/3.0.18 LibVLC/3.0.18";
     private boolean compatTsMode = false;
     private volatile boolean currentChannelUsesMp2Audio = false;
     private long pendingResumePositionMs = 0L;
@@ -1854,6 +1875,11 @@ public class AchourNativePlayerView extends FrameLayout {
                 if (probedKind.equals(activeStreamKind)) {
                     return;
                 }
+                if (AchourStreamUtils.KIND_HLS.equals(activeStreamKind)
+                        && AchourStreamUtils.KIND_PROGRESSIVE.equals(probedKind)
+                        && AchourStreamUtils.isMediaSegmentUrl(probedUrl)) {
+                    return;
+                }
                 triedContainerSwitch = true;
                 forcedStreamKind = probedKind;
                 if (originalRequestedUrl != null
@@ -2061,7 +2087,7 @@ public class AchourNativePlayerView extends FrameLayout {
                 new HlsMediaSource.Factory(persistentHttpFactory)
                         .setExtractorFactory(compatHlsExtractorFactory)
                         .setAllowChunklessPreparation(false)
-                        .setTimestampAdjusterInitializationTimeoutMs(2500L)
+                        .setTimestampAdjusterInitializationTimeoutMs(8000L)
                         .setLoadErrorHandlingPolicy(liveErrorPolicy);
 
         buildExoPlayer(context, initialForLive || isMultiSlot);
@@ -2186,7 +2212,9 @@ public class AchourNativePlayerView extends FrameLayout {
                 "ffmpegAvailable=" + nextLibAvailable
                         + " forLive=" + forLive
                         + " vStage=" + builtVideoFallbackStage
-                        + " aStage=" + builtAudioFallbackStage,
+                        + " aStage=" + builtAudioFallbackStage
+                        + " h264Supports=" + (nextLibAvailable && FfmpegLibrary.supportsFormat(MimeTypes.VIDEO_H264))
+                        + " hevcSupports=" + (nextLibAvailable && FfmpegLibrary.supportsFormat(MimeTypes.VIDEO_H265)),
                 true
         );
 
@@ -2239,11 +2267,13 @@ public class AchourNativePlayerView extends FrameLayout {
             builtFfmpegAudioVerifiedForMp2 = compatRf.isFfmpegAudioVerifiedForMp2();
             builtFfmpegAudioVerifiedForMp1 = compatRf.isFfmpegAudioVerifiedForMp1();
             builtFfmpegVideoVerifiedForHevc = compatRf.isFfmpegVideoVerifiedForHevc();
+            builtFfmpegVideoVerifiedForH264 = compatRf.isFfmpegVideoVerifiedForH264();
             builtAudioSinkPcmVerified = compatRf.isAudioSinkVerifiedForPcm();
         } else {
             builtFfmpegAudioVerifiedForMp2 = false;
             builtFfmpegAudioVerifiedForMp1 = false;
             builtFfmpegVideoVerifiedForHevc = false;
+            builtFfmpegVideoVerifiedForH264 = false;
             builtAudioSinkPcmVerified = false;
         }
 
@@ -2319,9 +2349,16 @@ public class AchourNativePlayerView extends FrameLayout {
                             ? (System.currentTimeMillis() - liveBufferingStartedAtMs)
                             : 0L;
                     liveBufferingStartedAtMs = 0L;
+                    boolean ffmpegUsed = cachedVideoDecoderName != null
+                            && cachedVideoDecoderName.toLowerCase(Locale.ROOT).contains("ffmpeg");
                     recordLiveDiag(
                             "STATE_READY",
                             "stallMs=" + stallMs
+                                    + " mode=" + activeStreamKind
+                                    + " vStage=" + builtVideoFallbackStage
+                                    + " compatTs=" + compatTsMode
+                                    + " ffmpegUsed=" + ffmpegUsed
+                                    + " retry=" + retryCount
                                     + " vCodec=" + cachedVideoCodec
                                     + " vDec=" + cachedVideoDecoderName
                                     + " res=" + cachedVideoResolution
@@ -2342,11 +2379,15 @@ public class AchourNativePlayerView extends FrameLayout {
                     long initializationDurationMs
             ) {
                 cachedVideoDecoderName = decoderName != null ? decoderName : "";
+                boolean isFfmpegVideo = cachedVideoDecoderName.toLowerCase(Locale.ROOT).contains("ffmpeg");
                 recordDiag(
                         "VIDEO_DECODER",
                         "name=" + cachedVideoDecoderName
+                                + " isFfmpeg=" + isFfmpegVideo
                                 + " initMs=" + initializationDurationMs
-                                + " vStage=" + builtVideoFallbackStage,
+                                + " vStage=" + builtVideoFallbackStage
+                                + " mode=" + activeStreamKind
+                                + " compatTs=" + compatTsMode,
                         true
                 );
             }
@@ -2697,16 +2738,40 @@ public class AchourNativePlayerView extends FrameLayout {
                     return;
                 }
 
+                boolean isDecoderErr = AchourStreamUtils.isDecoderErrorCode(error.errorCode);
+                boolean isAudioErr = isDecoderErr && AchourStreamUtils.isAudioError(error);
+                boolean isVideoErr = isDecoderErr && AchourStreamUtils.isVideoError(error);
+                boolean isVideoDecoderErr = isDecoderErr && isVideoErr && !isAudioErr;
+                boolean isHlsLive = currentIsLive && AchourStreamUtils.KIND_HLS.equals(activeStreamKind);
+
+                String failedHttpUrl = AchourStreamUtils.extractInvalidHttpStatusUrl(error);
+                boolean isSubResource404 = (diag.httpStatus == 404
+                        || error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS)
+                        && !failedHttpUrl.isEmpty()
+                        && AchourStreamUtils.isMediaSegmentUrl(failedHttpUrl);
+                if (isSubResource404 && diag.httpStatus == 404) {
+                    recordDiag(
+                            "HTTP_404_SUBRESOURCE",
+                            "mode=" + activeStreamKind
+                                    + " seg=" + AchourStreamUtils.redactUrlForLog(failedHttpUrl)
+                                    + " action=KEEP_MAIN_URL",
+                            true
+                    );
+                }
+
                 // 1. Dynamic HLS <-> Progressive TS recovery (handles redirects, Content-Type mismatches, #EXTM3U inside .ts or extensionless URLs)
+                //    Never switch HLS -> Progressive prematurely due to a video decoder failure.
                 String probedKind = streamProbeTracker.lastDetectedKind;
                 boolean probeDisagrees = (AchourStreamUtils.KIND_HLS.equals(probedKind)
                         || AchourStreamUtils.KIND_DASH.equals(probedKind)
                         || AchourStreamUtils.KIND_SS.equals(probedKind)
                         || AchourStreamUtils.KIND_PROGRESSIVE.equals(probedKind))
                         && !probedKind.equals(activeStreamKind);
+                boolean isContainerManifestErr = AchourStreamUtils.isContainerOrManifestErrorCode(error.errorCode);
 
-                if (!triedContainerSwitch
-                        && (probeDisagrees || AchourStreamUtils.isContainerOrManifestErrorCode(error.errorCode))
+                if (!isVideoDecoderErr
+                        && !triedContainerSwitch
+                        && (probeDisagrees || isContainerManifestErr)
                         && currentUrl != null
                         && !currentUrl.isEmpty()) {
                     triedContainerSwitch = true;
@@ -2732,6 +2797,7 @@ public class AchourNativePlayerView extends FrameLayout {
                     recordDiag(
                             "CONTAINER_SWITCH",
                             "from=" + activeStreamKind + " to=" + forcedStreamKind
+                                    + " reason=" + (probeDisagrees ? "probeDisagrees(" + probedKind + ")" : diag.errorCodeName)
                                     + " target=" + AchourStreamUtils.redactUrlForLog(targetUrl),
                             true
                     );
@@ -2739,14 +2805,49 @@ public class AchourNativePlayerView extends FrameLayout {
                     return;
                 }
 
-                // For open/public M3U streams, if a cached redirected URL expired or failed, revert to original playlist URL cleanly
-                if (currentIsPublicM3u
+                // 1b. HTTP 404 on a remembered alternate URL (main resource only, never HLS segment 404 or video decoder error):
+                //     revert ONCE to the original playlist URL requested by the user.
+                boolean isMainHttp404 = !isSubResource404
+                        && (diag.httpStatus == 404
+                        || (error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
+                        && cachedLastHttpStatus == 404));
+                if (!isVideoDecoderErr
+                        && isMainHttp404
+                        && usedRememberedAlternateUrl
                         && !retriedOriginalFromRememberedAlt
                         && originalRequestedUrl != null
                         && !originalRequestedUrl.isEmpty()
                         && currentUrl != null
                         && !originalRequestedUrl.equals(currentUrl)) {
                     retriedOriginalFromRememberedAlt = true;
+                    usedRememberedAlternateUrl = false;
+                    forgetAlternateUrl(originalRequestedUrl);
+                    forgetPublicKind(originalRequestedUrl);
+                    forcedStreamKind = AchourStreamUtils.KIND_AUTO;
+                    triedContainerSwitch = false;
+                    triedFallbackFormat = false;
+                    recordDiag(
+                            "HTTP_404_REVERT_ORIG",
+                            "fromAlt=" + AchourStreamUtils.redactUrlForLog(currentUrl)
+                                    + " toOrig=" + AchourStreamUtils.redactUrlForLog(originalRequestedUrl)
+                                    + " httpUrl=" + AchourStreamUtils.redactUrlForLog(failedHttpUrl),
+                            true
+                    );
+                    setMediaInternal(originalRequestedUrl, currentOptionsJson, true);
+                    return;
+                }
+
+                // For open/public M3U streams, if a cached redirected URL expired or failed, revert to original playlist URL cleanly
+                if (!isVideoDecoderErr
+                        && !isSubResource404
+                        && currentIsPublicM3u
+                        && !retriedOriginalFromRememberedAlt
+                        && originalRequestedUrl != null
+                        && !originalRequestedUrl.isEmpty()
+                        && currentUrl != null
+                        && !originalRequestedUrl.equals(currentUrl)) {
+                    retriedOriginalFromRememberedAlt = true;
+                    usedRememberedAlternateUrl = false;
                     forgetAlternateUrl(originalRequestedUrl);
                     forgetPublicKind(originalRequestedUrl);
                     forcedStreamKind = AchourStreamUtils.KIND_AUTO;
@@ -2758,12 +2859,10 @@ public class AchourNativePlayerView extends FrameLayout {
                 }
 
                 // 2. Per-channel compatibility fallback when a decoder fails on THIS channel (strictly independent Audio vs Video)
-                if (!isMultiSlot && AchourStreamUtils.isDecoderErrorCode(error.errorCode) && currentUrl != null) {
-                    boolean audioErr = AchourStreamUtils.isAudioError(error);
-                    boolean videoErr = AchourStreamUtils.isVideoError(error);
+                if (!isMultiSlot && isDecoderErr && currentUrl != null) {
                     boolean escalated = false;
 
-                    if (audioErr && !videoErr) {
+                    if (isAudioErr && !isVideoErr) {
                         int nextAudio = getNextAudioFallbackStage(audioFallbackStage);
                         if (nextAudio > audioFallbackStage
                                 && audioFallbackAttemptsForCurrentChannel < MAX_AUDIO_FALLBACK_ATTEMPTS
@@ -2774,7 +2873,89 @@ public class AchourNativePlayerView extends FrameLayout {
                             rememberAudioStageForCurrentChannel(audioFallbackStage);
                             escalated = true;
                         }
-                    } else if (videoErr && !audioErr) {
+                    } else if (isVideoErr && !isAudioErr) {
+                        if (isHlsLive && error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED) {
+                            // Stay strictly on HLS and escalate video decoder to FFmpeg (+ compatTsMode) when supported
+                            forcedStreamKind = AchourStreamUtils.KIND_HLS;
+                            String errMime = AchourStreamUtils.extractDecoderErrorMimeType(error);
+                            String videoMime = !errMime.isEmpty()
+                                    ? errMime
+                                    : (cachedVideoMime != null && !cachedVideoMime.isEmpty() ? cachedVideoMime : MimeTypes.VIDEO_H264);
+                            boolean isH264 = MimeTypes.VIDEO_H264.equalsIgnoreCase(videoMime);
+                            boolean isHevc = MimeTypes.VIDEO_H265.equalsIgnoreCase(videoMime);
+                            boolean ffmpegAvailable = FfmpegLibrary.isAvailable();
+                            boolean ffmpegSupportsMime = ffmpegAvailable && FfmpegLibrary.supportsFormat(videoMime);
+                            boolean ffmpegVerified = isH264
+                                    ? (builtFfmpegVideoVerifiedForH264 && ffmpegSupportsMime)
+                                    : (isHevc ? (builtFfmpegVideoVerifiedForHevc && ffmpegSupportsMime) : ffmpegSupportsMime);
+
+                            int prevStage = videoFallbackStage;
+                            boolean canTryVideoRecovery = videoFallbackAttemptsForCurrentChannel < MAX_VIDEO_FALLBACK_ATTEMPTS
+                                    && lastEscalatedVideoStageForSession != videoFallbackStage;
+                            int targetStage = prevStage;
+                            if (canTryVideoRecovery) {
+                                if (ffmpegVerified && prevStage < AchourRenderersFactory.VIDEO_STAGE_FFMPEG_PREFER) {
+                                    targetStage = AchourRenderersFactory.VIDEO_STAGE_FFMPEG_PREFER;
+                                } else {
+                                    targetStage = getNextVideoFallbackStage(prevStage);
+                                }
+                            }
+                            boolean enabledCompatTs = false;
+                            if (canTryVideoRecovery && !compatTsMode) {
+                                compatTsMode = true;
+                                rememberCompatTsForCurrentChannel();
+                                enabledCompatTs = true;
+                            }
+
+                            if (canTryVideoRecovery && (targetStage > prevStage || enabledCompatTs)) {
+                                lastEscalatedVideoStageForSession = prevStage;
+                                videoFallbackAttemptsForCurrentChannel++;
+                                if (targetStage > prevStage) {
+                                    videoFallbackStage = targetStage;
+                                    rememberVideoStageForCurrentChannel(videoFallbackStage);
+                                }
+                                recordDiag(
+                                        "HLS_VIDEO_DECODER_RECOVERY",
+                                        "reason=" + diag.errorCodeName
+                                                + " mime=" + videoMime
+                                                + " fromMode=" + activeStreamKind
+                                                + " toMode=" + forcedStreamKind
+                                                + " vStage=" + prevStage + "->" + videoFallbackStage
+                                                + " ffmpegAvail=" + ffmpegAvailable
+                                                + " ffmpegSupports=" + ffmpegSupportsMime
+                                                + " ffmpegVerified=" + ffmpegVerified
+                                                + " ffmpegSelected=" + (videoFallbackStage >= AchourRenderersFactory.VIDEO_STAGE_FFMPEG_PREFER && ffmpegVerified)
+                                                + " compatTs=" + compatTsMode
+                                                + " attempt=" + videoFallbackAttemptsForCurrentChannel + "/" + MAX_VIDEO_FALLBACK_ATTEMPTS
+                                                + " delayMs=150",
+                                        true
+                                );
+                                needsDecoderRebuildOnRetry = true;
+                                retryCount++;
+                                retryTargetGeneration = playbackGeneration;
+                                mainHandler.postDelayed(retryRunnable, 150L);
+                                return;
+                            }
+
+                            recordDiag(
+                                    "HLS_VIDEO_DECODER_EXHAUSTED",
+                                    "reason=" + diag.errorCodeName
+                                            + " mime=" + videoMime
+                                            + " mode=" + activeStreamKind
+                                            + " vStage=" + videoFallbackStage
+                                            + " ffmpegVerified=" + ffmpegVerified
+                                            + " compatTs=" + compatTsMode
+                                            + " attempts=" + videoFallbackAttemptsForCurrentChannel,
+                                    true
+                            );
+                            if (!hasReachedReadyForCurrentMedia) {
+                                handleLiveStartupErrorOrDefer("HLS_VIDEO_DECODER_EXHAUSTED", false);
+                            } else {
+                                declareTerminalPlaybackFailure("HLS_VIDEO_DECODER_EXHAUSTED");
+                            }
+                            return;
+                        }
+
                         int nextVideo = getNextVideoFallbackStage(videoFallbackStage);
                         if (nextVideo > videoFallbackStage) {
                             videoFallbackStage = nextVideo;
@@ -2803,6 +2984,43 @@ public class AchourNativePlayerView extends FrameLayout {
                     }
                 }
 
+                // Bounded HTTP User-Agent + Accept-Language fallback (matching Web Preview proxy UA list)
+                // Only runs on Live non-Xtream non-Stalker requests rejected by 401/403/406/429.
+                int effectiveHttpStatus = diag.httpStatus > 0 ? diag.httpStatus : cachedLastHttpStatus;
+                boolean isUaRetryableHttp = effectiveHttpStatus == 401
+                        || effectiveHttpStatus == 403
+                        || effectiveHttpStatus == 406
+                        || effectiveHttpStatus == 429;
+                if (!isMultiSlot
+                        && currentIsLive
+                        && !isVideoDecoderErr
+                        && !isSubResource404
+                        && !currentChannelUsesStalkerUa
+                        && currentUrl != null
+                        && !AchourStreamUtils.isLikelyXtreamUrl(currentUrl)
+                        && (!currentChannelHasExplicitUa || currentActiveUserAgent.startsWith("VLC/"))
+                        && isUaRetryableHttp
+                        && httpUaFallbackIndex < LIVE_FALLBACK_USER_AGENTS.length) {
+                    String prevUa = currentActiveUserAgent;
+                    httpUaFallbackIndex++;
+                    String nextUa = LIVE_FALLBACK_USER_AGENTS[httpUaFallbackIndex - 1];
+                    recordDiag(
+                            "HTTP_UA_FALLBACK",
+                            "http=" + effectiveHttpStatus
+                                    + " host=" + extractHostSafe(currentUrl)
+                                    + " oldUa=" + prevUa
+                                    + " newUa=" + nextUa
+                                    + " attempt=" + httpUaFallbackIndex + "/" + LIVE_FALLBACK_USER_AGENTS.length
+                                    + " delayMs=120",
+                            true
+                    );
+                    needsDecoderRebuildOnRetry = false;
+                    retryCount++;
+                    retryTargetGeneration = playbackGeneration;
+                    mainHandler.postDelayed(retryRunnable, 120L);
+                    return;
+                }
+
                 // For explicit HTTP auth/policy errors (400/401/403/410/451) before READY, defer NO SIGNAL until >= 19.5s on Live without retry spam
                 if (!hasReachedReadyForCurrentMedia
                         && isTerminalStartupHttpStatus(cachedLastHttpStatus)
@@ -2812,7 +3030,8 @@ public class AchourNativePlayerView extends FrameLayout {
                 }
 
                 // 3. Alternate .ts <-> .m3u8 URL fallback for live streams
-                if (currentIsLive && !triedFallbackFormat && currentUrl != null) {
+                //    Never trigger alternate URL switch for an HLS sub-resource 404 or an HLS video decoder failure.
+                if (currentIsLive && !triedFallbackFormat && !isSubResource404 && !(isHlsLive && isVideoDecoderErr) && currentUrl != null) {
                     String altUrl = AchourStreamUtils.buildAlternateStreamUrl(currentUrl);
                     if (altUrl != null) {
                         triedFallbackFormat = true;
@@ -2896,6 +3115,12 @@ public class AchourNativePlayerView extends FrameLayout {
                             && (AchourStreamUtils.KIND_HLS.equals(activeStreamKind)
                             || AchourStreamUtils.KIND_PROGRESSIVE.equals(activeStreamKind))) {
                         rememberPublicKind(originalRequestedUrl, activeStreamKind);
+                    }
+                    if (currentIsPublicM3u
+                            && httpUaFallbackIndex > 0
+                            && currentUrl != null && !currentUrl.isEmpty()
+                            && currentActiveUserAgent != null && !currentActiveUserAgent.isEmpty()) {
+                        rememberUaForHost(currentUrl, currentActiveUserAgent);
                     }
                     mainHandler.removeCallbacks(liveStartupWatchdog);
                     cachedIsEnded = false;
@@ -3156,6 +3381,33 @@ public class AchourNativePlayerView extends FrameLayout {
         }
     }
 
+    private static String extractHostSafe(String url) {
+        if (url == null || url.trim().isEmpty()) return "";
+        try {
+            Uri uri = Uri.parse(url.trim());
+            String host = uri.getHost();
+            return host != null ? host.toLowerCase(Locale.ROOT) : "";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private static void rememberUaForHost(String url, String userAgent) {
+        String host = extractHostSafe(url);
+        if (host.isEmpty() || userAgent == null || userAgent.trim().isEmpty()) return;
+        synchronized (rememberedUaByHost) {
+            rememberedUaByHost.put(host, userAgent.trim());
+        }
+    }
+
+    private static String getRememberedUaForHost(String url) {
+        String host = extractHostSafe(url);
+        if (host.isEmpty()) return null;
+        synchronized (rememberedUaByHost) {
+            return rememberedUaByHost.get(host);
+        }
+    }
+
     private static void rememberCompatTs(String url) {
         if (url == null) return;
         String key = url.trim();
@@ -3288,6 +3540,7 @@ public class AchourNativePlayerView extends FrameLayout {
         triedFallbackFormat = false;
         triedContainerSwitch = false;
         retriedOriginalFromRememberedAlt = false;
+        usedRememberedAlternateUrl = false;
         forcedStreamKind = AchourStreamUtils.KIND_AUTO;
         originalRequestedUrl = url.trim();
         boolean incomingIsPublicM3u = extractIsPublicM3uFromOptions(optionsJson, originalRequestedUrl);
@@ -3297,6 +3550,7 @@ public class AchourNativePlayerView extends FrameLayout {
             if (rememberedAlt != null) {
                 targetUrl = rememberedAlt;
                 triedFallbackFormat = true;
+                usedRememberedAlternateUrl = true;
             }
         }
         if (!isMultiSlot) {
@@ -3322,6 +3576,11 @@ public class AchourNativePlayerView extends FrameLayout {
         startupRecoveryCount = 0;
         audioFallbackAttemptsForCurrentChannel = 0;
         lastEscalatedAudioStageForSession = -1;
+        videoFallbackAttemptsForCurrentChannel = 0;
+        lastEscalatedVideoStageForSession = -1;
+        httpUaFallbackIndex = 0;
+        currentChannelHasExplicitUa = false;
+        currentChannelUsesStalkerUa = false;
         setMediaInternal(targetUrl, optionsJson, false);
     }
 
@@ -3384,6 +3643,8 @@ public class AchourNativePlayerView extends FrameLayout {
             JSONObject headerObject =
                     parsedOptions.optJSONObject("headers");
 
+            boolean hasExplicitUaInOpts = false;
+            boolean usesStalkerUaInOpts = false;
             if (headerObject != null) {
                 Iterator<String> keys = headerObject.keys();
 
@@ -3392,13 +3653,26 @@ public class AchourNativePlayerView extends FrameLayout {
                     String value = headerObject.optString(key, "");
 
                     if (!value.isEmpty()) {
-                        if ("connection".equalsIgnoreCase(key.trim())) {
+                        String trimmedKey = key.trim();
+                        if ("connection".equalsIgnoreCase(trimmedKey)) {
                             hasExplicitConnectionHeader = true;
+                        } else if ("user-agent".equalsIgnoreCase(trimmedKey)) {
+                            hasExplicitUaInOpts = true;
+                            if (value.contains("MAG200")) {
+                                usesStalkerUaInOpts = true;
+                            }
+                        } else if ("x-user-agent".equalsIgnoreCase(trimmedKey)) {
+                            usesStalkerUaInOpts = true;
                         }
                         rawHeaders.put(key, value);
                     }
                 }
             }
+            if (!isFallbackAttempt) {
+                httpUaFallbackIndex = 0;
+            }
+            currentChannelHasExplicitUa = hasExplicitUaInOpts;
+            currentChannelUsesStalkerUa = usesStalkerUaInOpts;
 
             currentEngine = parsedOptions.optString("engine", "exoplayer");
         } catch (Exception ignored) {
@@ -3521,6 +3795,8 @@ public class AchourNativePlayerView extends FrameLayout {
             pendingResumePositionMs = 0L;
             audioFallbackAttemptsForCurrentChannel = 0;
             lastEscalatedAudioStageForSession = -1;
+            videoFallbackAttemptsForCurrentChannel = 0;
+            lastEscalatedVideoStageForSession = -1;
             forcedStreamKind = AchourStreamUtils.KIND_AUTO;
             triedContainerSwitch = false;
         }
@@ -3837,8 +4113,33 @@ public class AchourNativePlayerView extends FrameLayout {
             rawHeaders.put("Connection", (isLiveStream && !isHlsStream) ? "close" : "keep-alive");
         }
 
+        if (isLiveStream && !isMultiSlot && !currentChannelUsesStalkerUa && !AchourStreamUtils.isLikelyXtreamUrl(trimmedUrl)) {
+            boolean hasAcceptLang = false;
+            for (String hk : rawHeaders.keySet()) {
+                if ("accept-language".equalsIgnoreCase(hk)) {
+                    hasAcceptLang = true;
+                    break;
+                }
+            }
+            if (httpUaFallbackIndex >= 1 && httpUaFallbackIndex <= LIVE_FALLBACK_USER_AGENTS.length) {
+                rawHeaders.put("User-Agent", LIVE_FALLBACK_USER_AGENTS[httpUaFallbackIndex - 1]);
+                if (!hasAcceptLang) {
+                    rawHeaders.put("Accept-Language", DEFAULT_ACCEPT_LANGUAGE);
+                }
+            } else if (!currentChannelHasExplicitUa && isPublicM3u) {
+                String rememberedUa = getRememberedUaForHost(trimmedUrl);
+                if (rememberedUa != null && !rememberedUa.isEmpty()) {
+                    rawHeaders.put("User-Agent", rememberedUa);
+                    if (!hasAcceptLang) {
+                        rawHeaders.put("Accept-Language", DEFAULT_ACCEPT_LANGUAGE);
+                    }
+                }
+            }
+        }
+
         AchourStreamUtils.NormalizedHeaders normalizedHeaders =
                 AchourStreamUtils.normalizeHeaders(rawHeaders, "VLC/3.0.18 LibVLC/3.0.18");
+        currentActiveUserAgent = normalizedHeaders.userAgent;
 
         if (persistentHttpFactory != null) {
             persistentHttpFactory.setUserAgent(normalizedHeaders.userAgent);
@@ -3940,7 +4241,12 @@ public class AchourNativePlayerView extends FrameLayout {
                 && isPublicM3u
                 && !triedContainerSwitch
                 && AchourStreamUtils.KIND_AMBIGUOUS.equals(urlDetectedKind);
-        streamProbeTracker.reset(playbackGeneration, allowProbePeek);
+        boolean allowHlsSameOriginQueryFallback = isLiveStream
+                && !isMultiSlot
+                && isHlsStream
+                && !currentChannelUsesStalkerUa
+                && !AchourStreamUtils.isLikelyXtreamUrl(trimmedUrl);
+        streamProbeTracker.reset(playbackGeneration, allowProbePeek, allowHlsSameOriginQueryFallback);
 
         if (!isMultiSlot) {
             cancelStaleHttpCallsBefore(playbackGeneration);
@@ -4687,6 +4993,12 @@ public class AchourNativePlayerView extends FrameLayout {
         currentChannelUsesMp2Audio = false;
         forcedStreamKind = AchourStreamUtils.KIND_AUTO;
         triedContainerSwitch = false;
+        usedRememberedAlternateUrl = false;
+        videoFallbackAttemptsForCurrentChannel = 0;
+        lastEscalatedVideoStageForSession = -1;
+        httpUaFallbackIndex = 0;
+        currentChannelHasExplicitUa = false;
+        currentChannelUsesStalkerUa = false;
         currentRequestId = "";
         originalRequestedUrl = "";
         currentUrl = "";
@@ -5098,6 +5410,7 @@ public class AchourNativePlayerView extends FrameLayout {
         private final AtomicBoolean ffmpegAudioVerifiedForMp2 = new AtomicBoolean(false);
         private final AtomicBoolean ffmpegAudioVerifiedForMp1 = new AtomicBoolean(false);
         private final AtomicBoolean ffmpegVideoVerifiedForHevc = new AtomicBoolean(false);
+        private final AtomicBoolean ffmpegVideoVerifiedForH264 = new AtomicBoolean(false);
         private final AtomicBoolean audioSinkVerifiedForPcm = new AtomicBoolean(false);
 
         CompatNextRenderersFactory(Context context, int videoStage, int audioStage) {
@@ -5247,6 +5560,10 @@ public class AchourNativePlayerView extends FrameLayout {
             return ffmpegVideoVerifiedForHevc.get();
         }
 
+        boolean isFfmpegVideoVerifiedForH264() {
+            return ffmpegVideoVerifiedForH264.get();
+        }
+
         boolean isAudioSinkVerifiedForPcm() {
             return audioSinkVerifiedForPcm.get();
         }
@@ -5347,18 +5664,24 @@ public class AchourNativePlayerView extends FrameLayout {
             );
 
             boolean hevcFfmpegVerified = false;
+            boolean h264FfmpegVerified = false;
             if (out != null) {
                 for (int i = 0; i < out.size(); i++) {
                     Renderer r = out.get(i);
                     if (r == null) continue;
                     String rName = (r.getName() + " " + r.getClass().getName()).toLowerCase(Locale.ROOT);
-                    if (rName.contains("ffmpeg") && rendererSupportsMime(r, MimeTypes.VIDEO_H265)) {
-                        hevcFfmpegVerified = true;
-                        break;
+                    if (rName.contains("ffmpeg")) {
+                        if (!hevcFfmpegVerified && rendererSupportsMime(r, MimeTypes.VIDEO_H265)) {
+                            hevcFfmpegVerified = true;
+                        }
+                        if (!h264FfmpegVerified && rendererSupportsMime(r, MimeTypes.VIDEO_H264)) {
+                            h264FfmpegVerified = true;
+                        }
                     }
                 }
             }
             ffmpegVideoVerifiedForHevc.set(hevcFfmpegVerified);
+            ffmpegVideoVerifiedForH264.set(h264FfmpegVerified);
 
             for (int i = 0; i < out.size(); i++) {
                 Renderer r = out.get(i);
@@ -5375,7 +5698,8 @@ public class AchourNativePlayerView extends FrameLayout {
                                     eventListener,
                                     MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY,
                                     videoStage,
-                                    ffmpegVideoVerifiedForHevc
+                                    ffmpegVideoVerifiedForHevc,
+                                    ffmpegVideoVerifiedForH264
                             )
                     );
                     break;
@@ -5408,6 +5732,7 @@ public class AchourNativePlayerView extends FrameLayout {
 
         private final int videoStage;
         private final AtomicBoolean ffmpegVideoVerifiedForHevc;
+        private final AtomicBoolean ffmpegVideoVerifiedForH264;
 
         CompatMediaCodecVideoRenderer(
                 Context context,
@@ -5419,7 +5744,8 @@ public class AchourNativePlayerView extends FrameLayout {
                 @Nullable VideoRendererEventListener eventListener,
                 int maxDroppedFramesToNotify,
                 int videoStage,
-                AtomicBoolean ffmpegVideoVerifiedForHevc
+                AtomicBoolean ffmpegVideoVerifiedForHevc,
+                AtomicBoolean ffmpegVideoVerifiedForH264
         ) {
             super(
                     context,
@@ -5433,6 +5759,7 @@ public class AchourNativePlayerView extends FrameLayout {
             );
             this.videoStage = videoStage;
             this.ffmpegVideoVerifiedForHevc = ffmpegVideoVerifiedForHevc;
+            this.ffmpegVideoVerifiedForH264 = ffmpegVideoVerifiedForH264;
         }
 
         @Override
@@ -5528,6 +5855,12 @@ public class AchourNativePlayerView extends FrameLayout {
             }
 
             // Per-channel H.264 fallback stage (only after HW failure/freeze on this specific channel)
+            if (videoStage == AchourRenderersFactory.VIDEO_STAGE_FFMPEG_PREFER
+                    && !requiresSecureDecoder
+                    && isH264FfmpegReady()) {
+                Log.d(DIAG_TAG, "[H264_STAGE2_FFMPEG] yielding H.264 to verified FfmpegVideoRenderer");
+                return Collections.emptyList();
+            }
             if (compatibleSw.isEmpty()
                     && !requiresSecureDecoder
                     && FfmpegLibrary.isAvailable()
@@ -5544,6 +5877,12 @@ public class AchourNativePlayerView extends FrameLayout {
             }
             ordered.addAll(incompatible);
             return ordered;
+        }
+
+        private boolean isH264FfmpegReady() {
+            return ffmpegVideoVerifiedForH264.get()
+                    && FfmpegLibrary.isAvailable()
+                    && FfmpegLibrary.supportsFormat(MimeTypes.VIDEO_H264);
         }
 
         private boolean isHevcFfmpegReady() {

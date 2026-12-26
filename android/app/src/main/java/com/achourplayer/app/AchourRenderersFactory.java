@@ -426,6 +426,16 @@ public class AchourRenderersFactory extends NextRenderersFactory {
                 return Collections.emptyList();
             }
 
+            if (videoStage == VIDEO_STAGE_FFMPEG_PREFER
+                    && !requiresSecureDecoder
+                    && format.sampleMimeType != null
+                    && FfmpegLibrary.isAvailable()
+                    && FfmpegLibrary.supportsFormat(format.sampleMimeType)) {
+                Log.d(DIAG_TAG, "[VIDEO_STAGE2_FFMPEG] yielding " + format.sampleMimeType
+                        + " to NextLib FfmpegVideoRenderer");
+                return Collections.emptyList();
+            }
+
             List<MediaCodecInfo> ordered = new ArrayList<>(baseInfos.size());
             if (videoStage == VIDEO_STAGE_HARDWARE_FIRST || (AchourStreamUtils.isLegacyFireTvOrApi25() && !compatibleHw.isEmpty())) {
                 // Keep compatible HW decoders strictly first (never force SW/FFmpeg blindly on Fire TV).

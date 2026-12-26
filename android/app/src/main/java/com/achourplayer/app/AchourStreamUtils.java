@@ -27,6 +27,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
+import okhttp3.HttpUrl;
 import okhttp3.Interceptor;
 import okhttp3.Request;
 import okhttp3.Response;
@@ -390,15 +391,25 @@ public final class AchourStreamUtils {
             );
         }
 
+        private static final class QueryRetryMarker {
+            static final QueryRetryMarker INSTANCE = new QueryRetryMarker();
+        }
+
         private final Object stateLock = new Object();
         public volatile int activeGeneration = 0;
         public volatile boolean allowBodyPeek = false;
+        public volatile boolean allowHlsSameOriginQueryFallback = false;
         public volatile int lastHttpStatus = 0;
         public volatile long lastHttp2xxAtMs = 0L;
         public volatile int http2xxCount = 0;
         public volatile String lastFinalUrl = "";
         public volatile String lastContentType = "";
         public volatile String lastDetectedKind = KIND_AMBIGUOUS;
+        private volatile String manifestScheme = "";
+        private volatile String manifestHost = "";
+        private volatile int manifestPort = -1;
+        private volatile String manifestQueryString = "";
+        private volatile String manifestUrlNoQuery = "";
         private volatile OnKindProbedListener onKindProbedListener = null;
         private volatile OnHttpResponseListener onHttpResponseListener = null;
 
@@ -411,23 +422,33 @@ public final class AchourStreamUtils {
         }
 
         public void reset() {
-            reset(activeGeneration, false);
+            reset(activeGeneration, false, false);
         }
 
         public void reset(int generation) {
-            reset(generation, false);
+            reset(generation, false, false);
         }
 
         public void reset(int generation, boolean allowBodyPeek) {
+            reset(generation, allowBodyPeek, false);
+        }
+
+        public void reset(int generation, boolean allowBodyPeek, boolean allowHlsSameOriginQueryFallback) {
             synchronized (stateLock) {
                 this.activeGeneration = generation;
                 this.allowBodyPeek = allowBodyPeek;
+                this.allowHlsSameOriginQueryFallback = allowHlsSameOriginQueryFallback;
                 this.lastHttpStatus = 0;
                 this.lastHttp2xxAtMs = 0L;
                 this.http2xxCount = 0;
                 this.lastFinalUrl = "";
                 this.lastContentType = "";
                 this.lastDetectedKind = KIND_AMBIGUOUS;
+                this.manifestScheme = "";
+                this.manifestHost = "";
+                this.manifestPort = -1;
+                this.manifestQueryString = "";
+                this.manifestUrlNoQuery = "";
             }
         }
 
@@ -440,11 +461,66 @@ public final class AchourStreamUtils {
                 if (reqGen != null && (reqGen <= 0 || reqGen != activeGeneration)) {
                     return response;
                 }
+
+                // Scoped HLS same-origin query-token fallback:
+                // Only triggers if an HLS sub-playlist or media segment without query params fails with 401/403/404,
+                // matches the exact scheme/host/port of a 2xx manifest in this same generation, and has not retried yet.
+                int initialCode = response.code();
+                if (allowHlsSameOriginQueryFallback
+                        && (initialCode == 401 || initialCode == 403 || initialCode == 404)
+                        && request.tag(QueryRetryMarker.class) == null) {
+                    HttpUrl reqHttpUrl = request.url();
+                    String existingQuery = reqHttpUrl.encodedQuery();
+                    String savedScheme;
+                    String savedHost;
+                    int savedPort;
+                    String savedQuery;
+                    String savedManifestBase;
+                    synchronized (stateLock) {
+                        savedScheme = manifestScheme;
+                        savedHost = manifestHost;
+                        savedPort = manifestPort;
+                        savedQuery = manifestQueryString;
+                        savedManifestBase = manifestUrlNoQuery;
+                    }
+                    String reqNoQuery = reqHttpUrl.newBuilder().query(null).build().toString();
+                    boolean isEmptyQuery = existingQuery == null || existingQuery.isEmpty();
+                    boolean isSameOrigin = !savedHost.isEmpty()
+                            && savedScheme.equalsIgnoreCase(reqHttpUrl.scheme())
+                            && savedHost.equalsIgnoreCase(reqHttpUrl.host())
+                            && savedPort == reqHttpUrl.port();
+                    String reqPathLower = reqHttpUrl.encodedPath().toLowerCase(Locale.ROOT);
+                    boolean isHlsSubResource = isMediaSegmentUrl(reqHttpUrl.toString())
+                            || reqPathLower.endsWith(".m3u8")
+                            || (!savedManifestBase.isEmpty() && !savedManifestBase.equals(reqNoQuery));
+                    if (isEmptyQuery && isSameOrigin && !savedQuery.isEmpty() && isHlsSubResource) {
+                        HttpUrl retryUrl = reqHttpUrl.newBuilder()
+                                .encodedQuery(savedQuery)
+                                .build();
+                        Request retryRequest = request.newBuilder()
+                                .url(retryUrl)
+                                .tag(QueryRetryMarker.class, QueryRetryMarker.INSTANCE)
+                                .build();
+                        Log.d(TAG, "[HLS_QUERY_RETRY] status=" + initialCode
+                                + " url=" + redactUrlForLog(reqHttpUrl.toString()));
+                        response.close();
+                        response = chain.proceed(retryRequest);
+                        if (reqGen != null && (reqGen <= 0 || reqGen != activeGeneration)) {
+                            return response;
+                        }
+                    }
+                }
+
                 String finalUrl = response.request().url().toString();
                 String contentType = response.header("Content-Type", "");
                 String safeContentType = contentType != null ? contentType : "";
                 int code = response.code();
                 boolean isSegment = isMediaSegmentUrl(finalUrl);
+                String lowerCtForManifest = safeContentType.toLowerCase(Locale.ROOT);
+                boolean isManifestResponse = code >= 200 && code < 300
+                        && !isSegment
+                        && (lowerCtForManifest.contains("mpegurl")
+                        || response.request().url().encodedPath().toLowerCase(Locale.ROOT).endsWith(".m3u8"));
 
                 boolean shouldInspectKind;
                 boolean canPeekBody;
@@ -460,6 +536,17 @@ public final class AchourStreamUtils {
                     if (!isSegment || lastFinalUrl.isEmpty()) {
                         lastFinalUrl = finalUrl;
                         lastContentType = safeContentType;
+                    }
+                    if (allowHlsSameOriginQueryFallback && isManifestResponse) {
+                        HttpUrl finalHttpUrl = response.request().url();
+                        String encQuery = finalHttpUrl.encodedQuery();
+                        if (encQuery != null && !encQuery.isEmpty() && encQuery.length() <= 512) {
+                            manifestScheme = finalHttpUrl.scheme();
+                            manifestHost = finalHttpUrl.host();
+                            manifestPort = finalHttpUrl.port();
+                            manifestQueryString = encQuery;
+                            manifestUrlNoQuery = finalHttpUrl.newBuilder().query(null).build().toString();
+                        }
                     }
                     shouldInspectKind = KIND_AMBIGUOUS.equals(lastDetectedKind);
                     canPeekBody = allowBodyPeek && shouldInspectKind;
@@ -549,8 +636,10 @@ public final class AchourStreamUtils {
                         String detected = detectStreamTypeFromHttp(finalUrl, safeContentType, prefix);
                         if (!KIND_AMBIGUOUS.equals(detected)) {
                             if (isSegment && KIND_PROGRESSIVE.equals(detected)
-                                    && (lowerFinal.contains(".m3u8") || lastFinalUrl.contains(".m3u8"))) {
-                                // TS segment within HLS playlist; keep KIND_HLS
+                                    && (lowerFinal.contains(".m3u8")
+                                    || lastFinalUrl.toLowerCase(Locale.ROOT).contains(".m3u8")
+                                    || (!lastFinalUrl.isEmpty() && !lastFinalUrl.equals(finalUrl)))) {
+                                // TS/media segment within an active playlist; do not misclassify HLS as progressive
                             } else {
                                 lastDetectedKind = detected;
                                 resolvedNow = detected;
@@ -766,6 +855,54 @@ public final class AchourStreamUtils {
             depth++;
         }
         return false;
+    }
+
+    public static String extractInvalidHttpStatusUrl(PlaybackException error) {
+        if (error == null) return "";
+        Throwable cur = error;
+        int depth = 0;
+        while (cur != null && depth < 8) {
+            if (cur instanceof HttpDataSource.InvalidResponseCodeException) {
+                HttpDataSource.InvalidResponseCodeException httpEx =
+                        (HttpDataSource.InvalidResponseCodeException) cur;
+                if (httpEx.dataSpec != null && httpEx.dataSpec.uri != null) {
+                    return httpEx.dataSpec.uri.toString();
+                }
+                return "";
+            }
+            Throwable next = cur.getCause();
+            if (next == cur) break;
+            cur = next;
+            depth++;
+        }
+        return "";
+    }
+
+    public static String extractDecoderErrorMimeType(PlaybackException error) {
+        if (error == null) return "";
+        Throwable cur = error;
+        int depth = 0;
+        while (cur != null && depth < 8) {
+            if (cur instanceof MediaCodecRenderer.DecoderInitializationException) {
+                String mime = ((MediaCodecRenderer.DecoderInitializationException) cur).mimeType;
+                if (mime != null && !mime.isEmpty()) {
+                    return mime;
+                }
+            }
+            Throwable next = cur.getCause();
+            if (next == cur) break;
+            cur = next;
+            depth++;
+        }
+        if (error instanceof ExoPlaybackException) {
+            ExoPlaybackException exoErr = (ExoPlaybackException) error;
+            if (exoErr.rendererFormat != null
+                    && exoErr.rendererFormat.sampleMimeType != null
+                    && !exoErr.rendererFormat.sampleMimeType.isEmpty()) {
+                return exoErr.rendererFormat.sampleMimeType;
+            }
+        }
+        return "";
     }
 
     public static boolean isContainerOrManifestErrorCode(int errorCode) {
