@@ -371,26 +371,44 @@ public final class AchourStreamUtils {
      * so connection pools stay shared while zero extra connections are opened (safe for max_connections=1).
      */
     public static final class StreamProbeTracker implements Interceptor {
+        public interface OnKindProbedListener {
+            void onKindProbed(int generation, String detectedKind, String finalUrl, String contentType);
+        }
+
+        private final Object stateLock = new Object();
         public volatile int activeGeneration = 0;
+        public volatile boolean allowBodyPeek = false;
         public volatile int lastHttpStatus = 0;
         public volatile long lastHttp2xxAtMs = 0L;
         public volatile int http2xxCount = 0;
         public volatile String lastFinalUrl = "";
         public volatile String lastContentType = "";
         public volatile String lastDetectedKind = KIND_AMBIGUOUS;
+        private volatile OnKindProbedListener onKindProbedListener = null;
+
+        public void setOnKindProbedListener(OnKindProbedListener listener) {
+            this.onKindProbedListener = listener;
+        }
 
         public void reset() {
-            reset(activeGeneration);
+            reset(activeGeneration, false);
         }
 
         public void reset(int generation) {
-            activeGeneration = generation;
-            lastHttpStatus = 0;
-            lastHttp2xxAtMs = 0L;
-            http2xxCount = 0;
-            lastFinalUrl = "";
-            lastContentType = "";
-            lastDetectedKind = KIND_AMBIGUOUS;
+            reset(generation, false);
+        }
+
+        public void reset(int generation, boolean allowBodyPeek) {
+            synchronized (stateLock) {
+                this.activeGeneration = generation;
+                this.allowBodyPeek = allowBodyPeek;
+                this.lastHttpStatus = 0;
+                this.lastHttp2xxAtMs = 0L;
+                this.http2xxCount = 0;
+                this.lastFinalUrl = "";
+                this.lastContentType = "";
+                this.lastDetectedKind = KIND_AMBIGUOUS;
+            }
         }
 
         @Override
@@ -399,39 +417,50 @@ public final class AchourStreamUtils {
             Integer reqGen = request.tag(Integer.class);
             Response response = chain.proceed(request);
             try {
-                if (reqGen != null && reqGen != activeGeneration) {
+                if (reqGen != null && (reqGen <= 0 || reqGen != activeGeneration)) {
                     return response;
                 }
                 String finalUrl = response.request().url().toString();
                 String contentType = response.header("Content-Type", "");
+                String safeContentType = contentType != null ? contentType : "";
                 int code = response.code();
-
-                lastHttpStatus = code;
-                if (code >= 200 && code < 400) {
-                    lastHttp2xxAtMs = System.currentTimeMillis();
-                    http2xxCount++;
-                }
-
                 boolean isSegment = isMediaSegmentUrl(finalUrl);
-                if (!isSegment || lastFinalUrl.isEmpty()) {
-                    lastFinalUrl = finalUrl;
-                    lastContentType = contentType != null ? contentType : "";
+
+                boolean shouldInspectKind;
+                boolean canPeekBody;
+                synchronized (stateLock) {
+                    if (reqGen != null && (reqGen <= 0 || reqGen != activeGeneration)) {
+                        return response;
+                    }
+                    lastHttpStatus = code;
+                    if (code >= 200 && code < 400) {
+                        lastHttp2xxAtMs = System.currentTimeMillis();
+                        http2xxCount++;
+                    }
+                    if (!isSegment || lastFinalUrl.isEmpty()) {
+                        lastFinalUrl = finalUrl;
+                        lastContentType = safeContentType;
+                    }
+                    shouldInspectKind = KIND_AMBIGUOUS.equals(lastDetectedKind);
+                    canPeekBody = allowBodyPeek && shouldInspectKind;
                 }
 
-                if (KIND_HLS.equals(lastDetectedKind) || KIND_DASH.equals(lastDetectedKind) || KIND_SS.equals(lastDetectedKind)) {
+                if (!shouldInspectKind) {
                     return response;
                 }
 
                 String prefix = "";
                 String lowerFinal = finalUrl.toLowerCase(Locale.ROOT);
-                String lowerCt = (contentType != null ? contentType : "").toLowerCase(Locale.ROOT);
+                String lowerCt = safeContentType.toLowerCase(Locale.ROOT);
                 boolean alreadyKnownBinaryMedia = isSegment
                         || lowerFinal.endsWith(".mkv")
                         || lowerCt.contains("video/mp4")
                         || lowerCt.contains("video/x-matroska")
                         || lowerCt.contains("audio/");
 
-                boolean needPeek = KIND_AMBIGUOUS.equals(lastDetectedKind)
+                // Restrict synchronous 96-byte body peeking strictly to ambiguous public M3U streams
+                // so Xtream, Stalker, VOD, and explicit HLS URLs never incur extra response buffering latency.
+                boolean needPeek = canPeekBody
                         && response.isSuccessful()
                         && !alreadyKnownBinaryMedia
                         && (!lowerCt.contains("mpegurl") && !lowerCt.contains("mp2t"));
@@ -454,15 +483,35 @@ public final class AchourStreamUtils {
                     }
                 }
 
-                if (KIND_AMBIGUOUS.equals(lastDetectedKind)) {
-                    String detected = detectStreamTypeFromHttp(finalUrl, contentType != null ? contentType : "", prefix);
-                    if (!KIND_AMBIGUOUS.equals(detected)) {
-                        if (isSegment && KIND_PROGRESSIVE.equals(detected) && (lowerFinal.contains(".m3u8") || lastFinalUrl.contains(".m3u8"))) {
-                            // TS segment within HLS playlist; keep KIND_HLS
-                        } else {
-                            lastDetectedKind = detected;
+                String resolvedNow = null;
+                String notifyUrl = finalUrl;
+                String notifyCt = safeContentType;
+                int notifyGen = 0;
+
+                synchronized (stateLock) {
+                    if (reqGen != null && (reqGen <= 0 || reqGen != activeGeneration)) {
+                        return response;
+                    }
+                    if (KIND_AMBIGUOUS.equals(lastDetectedKind)) {
+                        String detected = detectStreamTypeFromHttp(finalUrl, safeContentType, prefix);
+                        if (!KIND_AMBIGUOUS.equals(detected)) {
+                            if (isSegment && KIND_PROGRESSIVE.equals(detected)
+                                    && (lowerFinal.contains(".m3u8") || lastFinalUrl.contains(".m3u8"))) {
+                                // TS segment within HLS playlist; keep KIND_HLS
+                            } else {
+                                lastDetectedKind = detected;
+                                resolvedNow = detected;
+                                notifyUrl = lastFinalUrl;
+                                notifyCt = lastContentType;
+                                notifyGen = reqGen != null ? reqGen : activeGeneration;
+                            }
                         }
                     }
+                }
+
+                OnKindProbedListener listener = this.onKindProbedListener;
+                if (resolvedNow != null && listener != null && notifyGen > 0) {
+                    listener.onKindProbed(notifyGen, resolvedNow, notifyUrl, notifyCt);
                 }
             } catch (Exception e) {
                 Log.w(TAG, "StreamProbeTracker inspect error: " + e.getMessage());
