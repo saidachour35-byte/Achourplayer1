@@ -1,11 +1,13 @@
 package com.achourplayer.app;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.util.TypedValue;
 import android.media.MediaFormat;
@@ -226,17 +228,88 @@ public class AchourNativePlayerView extends FrameLayout {
                     return size() > MAX_REMEMBERED_ALT_URLS;
                 }
             };
+    private static final String PLAYER_PREFS_NAME = "achour_player_prefs";
+    private static final String PREF_GLOBAL_QUALITY_MODE = "global_quality_mode";
+    private static final String PREF_GLOBAL_QUALITY_HEIGHT = "global_quality_height";
+    private static final String PREF_GLOBAL_QUALITY_BITRATE = "global_quality_bitrate";
+    private static final String PREF_GLOBAL_QUALITY_LABEL = "global_quality_label";
+    private static final String PREF_FFMPEG_HOST_SIGS = "ffmpeg_host_sigs_json";
+
     private static final long CHANNEL_PROFILE_TTL_MS = 6L * 60L * 60L * 1000L;
+    private static final long FFMPEG_HOST_HINT_TTL_MS = 12L * 60L * 60L * 1000L;
     private static final long DEAD_VARIANT_HTTP_404_TTL_MS = 10L * 60L * 1000L;
     private static final long DEAD_VARIANT_TEMP_TTL_MS = 3L * 60L * 1000L;
+    private static final long MASTER_VARIANT_CACHE_TTL_MS = 90L * 1000L;
     private static final int MAX_DEAD_HLS_VARIANTS = 256;
     private static final int MAX_CHANNEL_PROFILES = 128;
+    private static final int MAX_FFMPEG_HOST_HINTS = 64;
+    private static final int MAX_MASTER_VARIANT_CACHE = 64;
     private static final int MAX_PARALLEL_VARIANT_PROBES = 5;
-    private static final long VARIANT_PROBE_PLAYLIST_TIMEOUT_MS = 2200L;
-    private static final long VARIANT_PROBE_SEGMENT_TIMEOUT_MS = 1800L;
-    private static final long VARIANT_PROBE_POST_VALID_GRACE_MS = 250L;
-    private static final long VARIANT_PROBE_MAX_BUDGET_MS = 7500L;
+    private static final long VARIANT_PROBE_PLAYLIST_TIMEOUT_MS = 1600L;
+    private static final long VARIANT_PROBE_SEGMENT_TIMEOUT_MS = 1400L;
+    private static final long VARIANT_PROBE_POST_VALID_GRACE_MS = 120L;
+    private static final long VARIANT_PROBE_MAX_BUDGET_MS = 6500L;
     private static final int VARIANT_PROBE_SEGMENT_MAX_BYTES = 376; // 2 MPEG-TS packets
+
+    private static volatile boolean playerPrefsLoaded = false;
+    private static volatile String globalQualityMode = "auto"; // "auto" or "manual"
+    private static volatile int globalQualityHeight = 0;
+    private static volatile int globalQualityBitrate = 0;
+    private static volatile String globalQualityLabel = "";
+
+    private static final class FfmpegHostHint {
+        final String key;
+        final String host;
+        final String mime;
+        final String resTier;
+        final String fpsBucket;
+        final int stage;
+        final long savedAtMs;
+
+        FfmpegHostHint(String key, String host, String mime, String resTier, String fpsBucket, int stage, long savedAtMs) {
+            this.key = key;
+            this.host = host;
+            this.mime = mime;
+            this.resTier = resTier;
+            this.fpsBucket = fpsBucket;
+            this.stage = stage;
+            this.savedAtMs = savedAtMs;
+        }
+
+        boolean isValid(long nowMs) {
+            return stage >= AchourRenderersFactory.VIDEO_STAGE_FFMPEG_PREFER
+                    && (nowMs - savedAtMs) <= FFMPEG_HOST_HINT_TTL_MS;
+        }
+    }
+
+    private static final class CachedMasterVariants {
+        final List<String> aliveUrls;
+        final long savedAtMs;
+
+        CachedMasterVariants(List<String> aliveUrls, long savedAtMs) {
+            this.aliveUrls = aliveUrls;
+            this.savedAtMs = savedAtMs;
+        }
+
+        boolean isValid(long nowMs) {
+            return aliveUrls != null && !aliveUrls.isEmpty() && (nowMs - savedAtMs) <= MASTER_VARIANT_CACHE_TTL_MS;
+        }
+    }
+
+    private static final Map<String, FfmpegHostHint> ffmpegHostHintBySignature =
+            new LinkedHashMap<String, FfmpegHostHint>(MAX_FFMPEG_HOST_HINTS, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, FfmpegHostHint> eldest) {
+                    return size() > MAX_FFMPEG_HOST_HINTS;
+                }
+            };
+    private static final Map<String, CachedMasterVariants> masterVariantCacheByUrl =
+            new LinkedHashMap<String, CachedMasterVariants>(MAX_MASTER_VARIANT_CACHE, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, CachedMasterVariants> eldest) {
+                    return size() > MAX_MASTER_VARIANT_CACHE;
+                }
+            };
 
     private static final ExecutorService hlsVariantProbeExecutor =
             Executors.newFixedThreadPool(MAX_PARALLEL_VARIANT_PROBES, runnable -> {
@@ -413,6 +486,24 @@ public class AchourNativePlayerView extends FrameLayout {
     private volatile String lastObservedHlsVariantUrl = "";
     private volatile boolean currentChannelProfileHit = false;
     private volatile boolean channelProfileSavedForCurrentMedia = false;
+    private volatile boolean currentChannelEscalatedFromMediaCodecFailure = false;
+    private volatile boolean currentChannelUsedHostFfmpegHint = false;
+    private volatile String currentMatchedFfmpegHintKey = "";
+    private volatile String currentRememberedHintLabel = "";
+    private volatile int lastAppliedGlobalQualityGen = -1;
+    private volatile long attemptStartMonoMs = 0L;
+    private volatile long stageMasterPlaylistMs = -1L;
+    private volatile long stageSubPlaylistMs = -1L;
+    private volatile long stageVariantSelectedMs = -1L;
+    private volatile long stageFirstSegmentMs = -1L;
+    private volatile long stageTracksDetectedMs = -1L;
+    private volatile long stageVideoDecoderMs = -1L;
+    private volatile long stageAudioDecoderMs = -1L;
+    private volatile long stageFirstFrameMs = -1L;
+    private volatile long stageReadyMs = -1L;
+    private volatile int lastVariantProbeAliveCount = 0;
+    private volatile int lastVariantProbeDeadCount = 0;
+    private volatile long lastVariantProbeElapsedMs = -1L;
     private boolean compatTsMode = false;
     private volatile boolean currentChannelUsesMp2Audio = false;
     private long pendingResumePositionMs = 0L;
@@ -547,6 +638,11 @@ public class AchourNativePlayerView extends FrameLayout {
                 return;
             }
             if (player.isPlaying() || !player.getPlayWhenReady()) {
+                return;
+            }
+            // Protect active sessions that already rendered frames and are still advancing
+            if (firstVideoFrameMs > 0L && (System.currentTimeMillis() - lastVideoFrameRenderedTimeMs) < 3500L) {
+                mainHandler.postDelayed(this, 1000L);
                 return;
             }
             if (currentUrl == null || currentUrl.isEmpty()) return;
@@ -938,7 +1034,7 @@ public class AchourNativePlayerView extends FrameLayout {
         cachedHasError = true;
         cachedIsPlaying = false;
         if (!isMultiSlot) {
-            cancelStaleHttpCallsBefore(playbackGeneration + 1);
+            cancelStaleHttpCallsBefore(playbackGeneration + 1, "TERMINAL_FAILURE:" + (reason != null ? reason : "UNKNOWN"));
         }
         if (player != null) {
             try {
@@ -1377,6 +1473,15 @@ public class AchourNativePlayerView extends FrameLayout {
         if (videoFreezeRecoveryInProgress || !currentIsLive || isMultiSlot) return;
         if (audioRecoveryScheduled) {
             // Audio recovery is already queued to rebuild the player cleanly; do not hijack it.
+            return;
+        }
+        // Do not tear down an active session on a transient codec warning while frames are actively rendering
+        if (reason != null
+                && reason.startsWith("VIDEO_CODEC_ERROR")
+                && firstVideoFrameMs > 0L
+                && lastVideoFrameRenderedTimeMs > 0L
+                && (System.currentTimeMillis() - lastVideoFrameRenderedTimeMs) < 2000L) {
+            recordDiag("TRANSIENT_VIDEO_CODEC_ERROR_IGNORED", reason, true);
             return;
         }
         videoFreezeRecoveryInProgress = true;
@@ -1840,6 +1945,10 @@ public class AchourNativePlayerView extends FrameLayout {
     }
 
     private void cancelStaleHttpCallsBefore(int currentGeneration) {
+        cancelStaleHttpCallsBefore(currentGeneration, "STALE_GENERATION");
+    }
+
+    private void cancelStaleHttpCallsBefore(int currentGeneration, String reason) {
         List<okhttp3.Call> toCancel = new ArrayList<>();
         int lastCanceledGen = -1;
         synchronized (activeHttpCalls) {
@@ -1864,10 +1973,24 @@ public class AchourNativePlayerView extends FrameLayout {
             }
         }
         if (!toCancel.isEmpty() && lastCanceledGen > 0 && !isMultiSlot && currentIsLive) {
+            String safeReason = (reason != null && !reason.isEmpty()) ? reason : "UNKNOWN";
+            recordDiag(
+                    "HTTP_CALLS_CANCELED",
+                    "gen=" + lastCanceledGen
+                            + " curGen=" + playbackGeneration
+                            + " count=" + toCancel.size()
+                            + " hadFirstFrame=" + (firstVideoFrameMs > 0L)
+                            + " hadReady=" + hasReachedReadyForCurrentMedia
+                            + " reason=" + safeReason,
+                    true
+            );
             try {
                 AchourDiagnosticStore diag = AchourDiagnosticStore.peekInstance();
                 if (diag != null) {
-                    diag.markAttemptCanceled(lastCanceledGen, "canceled_calls=" + toCancel.size());
+                    diag.markAttemptCanceled(
+                            lastCanceledGen,
+                            "canceled_calls=" + toCancel.size() + " reason=" + safeReason
+                    );
                 }
             } catch (Exception ignored) {
             }
@@ -1875,7 +1998,11 @@ public class AchourNativePlayerView extends FrameLayout {
     }
 
     private void cancelAllTrackedHttpCalls() {
-        cancelStaleHttpCallsBefore(Integer.MAX_VALUE);
+        cancelStaleHttpCallsBefore(Integer.MAX_VALUE, "RESET_ALL");
+    }
+
+    private void cancelAllTrackedHttpCalls(String reason) {
+        cancelStaleHttpCallsBefore(Integer.MAX_VALUE, reason);
     }
 
     private final SurfaceHolder.Callback surfaceDiagCallback = new SurfaceHolder.Callback() {
@@ -1990,6 +2117,7 @@ public class AchourNativePlayerView extends FrameLayout {
     }
 
     private void initialize(Context context, boolean initialForLive) {
+        ensurePlayerPrefsLoaded(context);
         setFocusable(false);
         setFocusableInTouchMode(false);
         setDescendantFocusability(FOCUS_BLOCK_DESCENDANTS);
@@ -2382,6 +2510,36 @@ public class AchourNativePlayerView extends FrameLayout {
                     public void onProbeSummary(String summary) {
                         recordDiag("HLS_PREPROBE_SUMMARY", summary, true);
                     }
+
+                    @Override
+                    public void onVariantSelectionComplete(
+                            int generation,
+                            boolean usedCache,
+                            int total,
+                            int kept,
+                            int aliveCount,
+                            int deadCount,
+                            long probeElapsedMs
+                    ) {
+                        if (generation != playbackGeneration) return;
+                        lastVariantProbeAliveCount = aliveCount;
+                        lastVariantProbeDeadCount = deadCount;
+                        lastVariantProbeElapsedMs = probeElapsedMs;
+                        if (stageVariantSelectedMs < 0L) {
+                            stageVariantSelectedMs = elapsedSinceAttemptStartMs();
+                        }
+                        recordDiag(
+                                "STAGE_VARIANT_SELECTED",
+                                "cached=" + usedCache
+                                        + " total=" + total
+                                        + " kept=" + kept
+                                        + " alive=" + aliveCount
+                                        + " dead=" + deadCount
+                                        + " stageMs=" + stageVariantSelectedMs
+                                        + " probeMs=" + probeElapsedMs,
+                                true
+                        );
+                    }
                 };
 
         VariantFilteringHlsPlaylistParserFactory liveHlsPlaylistParserFactory =
@@ -2489,7 +2647,13 @@ public class AchourNativePlayerView extends FrameLayout {
     }
 
     private void buildExoPlayer(Context context, boolean forLive) {
-        playbackGeneration++;
+        buildExoPlayer(context, forLive, true);
+    }
+
+    private void buildExoPlayer(Context context, boolean forLive, boolean advanceGeneration) {
+        if (advanceGeneration) {
+            playbackGeneration++;
+        }
         mainHandler.removeCallbacks(retryRunnable);
         mainHandler.removeCallbacks(liveStartupWatchdog);
         mainHandler.removeCallbacks(silentAudioCheckRunnable);
@@ -2727,14 +2891,20 @@ public class AchourNativePlayerView extends FrameLayout {
                     long initializedTimestampMs,
                     long initializationDurationMs
             ) {
+                if (!isEventFromCurrentGeneration(eventTime)) return;
                 cachedVideoDecoderName = decoderName != null ? decoderName : "";
                 boolean isFfmpegVideo = cachedVideoDecoderName.toLowerCase(Locale.ROOT).contains("ffmpeg");
+                if (stageVideoDecoderMs < 0L) {
+                    stageVideoDecoderMs = elapsedSinceAttemptStartMs();
+                }
                 recordDiag(
                         "VIDEO_DECODER",
                         "name=" + cachedVideoDecoderName
                                 + " isFfmpeg=" + isFfmpegVideo
                                 + " initMs=" + initializationDurationMs
+                                + " stageMs=" + stageVideoDecoderMs
                                 + " vStage=" + builtVideoFallbackStage
+                                + " remembered=" + (currentRememberedHintLabel.isEmpty() ? "none" : currentRememberedHintLabel)
                                 + " mode=" + activeStreamKind
                                 + " compatTs=" + compatTsMode,
                         true
@@ -2748,12 +2918,17 @@ public class AchourNativePlayerView extends FrameLayout {
                     long initializedTimestampMs,
                     long initializationDurationMs
             ) {
+                if (!isEventFromCurrentGeneration(eventTime)) return;
                 cachedAudioDecoderName = decoderName != null ? decoderName : "";
+                if (stageAudioDecoderMs < 0L) {
+                    stageAudioDecoderMs = elapsedSinceAttemptStartMs();
+                }
                 refreshTrackSnapshots();
                 recordDiag(
                         "AUDIO_DECODER",
                         "name=" + cachedAudioDecoderName
                                 + " initMs=" + initializationDurationMs
+                                + " stageMs=" + stageAudioDecoderMs
                                 + " aStage=" + builtAudioFallbackStage,
                         true
                 );
@@ -2777,6 +2952,44 @@ public class AchourNativePlayerView extends FrameLayout {
                 }
                 if (format.bitrate > 0) {
                     cachedVideoBitrate = format.bitrate;
+                }
+                // Early smart host+MIME+res+FPS FFmpeg jump before MediaCodec wastes time failing
+                if (currentIsLive
+                        && !isMultiSlot
+                        && !hasReachedReadyForCurrentMedia
+                        && !currentChannelUsedHostFfmpegHint
+                        && videoFallbackStage < AchourRenderersFactory.VIDEO_STAGE_FFMPEG_PREFER
+                        && FfmpegLibrary.isAvailable()
+                        && FfmpegLibrary.supportsFormat(cachedVideoMime)) {
+                    FfmpegHostHint matched = lookupHostFfmpegHint(
+                            currentUrl,
+                            cachedVideoMime,
+                            format.height,
+                            format.frameRate
+                    );
+                    if (matched != null) {
+                        currentChannelUsedHostFfmpegHint = true;
+                        currentMatchedFfmpegHintKey = matched.key;
+                        currentRememberedHintLabel = "ffmpeg_host_sig(" + matched.key + ")";
+                        videoFallbackStage = AchourRenderersFactory.VIDEO_STAGE_FFMPEG_PREFER;
+                        if (!compatTsMode) {
+                            compatTsMode = true;
+                        }
+                        needsDecoderRebuildOnRetry = true;
+                        retryTargetGeneration = playbackGeneration;
+                        recordDiag(
+                                "FFMPEG_HOST_HINT_APPLY",
+                                "sig=" + matched.key
+                                        + " mime=" + cachedVideoMime
+                                        + " res=" + format.width + "x" + format.height
+                                        + " fps=" + format.frameRate
+                                        + " delayMs=0",
+                                true
+                        );
+                        mainHandler.removeCallbacks(retryRunnable);
+                        mainHandler.post(retryRunnable);
+                        return;
+                    }
                 }
                 recordDiag(
                         "VIDEO_FORMAT",
@@ -2850,10 +3063,15 @@ public class AchourNativePlayerView extends FrameLayout {
 
             @Override
             public void onRenderedFirstFrame(EventTime eventTime, Object output, long renderTimeMs) {
+                if (!isEventFromCurrentGeneration(eventTime)) return;
                 long now = System.currentTimeMillis();
                 lastVideoFrameRenderedTimeMs = now;
+                lastStartupProgressAtMs = now;
                 if (firstVideoFrameMs == 0L) {
                     firstVideoFrameMs = now;
+                }
+                if (stageFirstFrameMs < 0L) {
+                    stageFirstFrameMs = elapsedSinceAttemptStartMs();
                 }
                 totalRenderedVideoFrames++;
                 consecutiveDroppedVideoFrames = 0;
@@ -2865,11 +3083,14 @@ public class AchourNativePlayerView extends FrameLayout {
                                 + " vCodec=" + cachedVideoCodec
                                 + " res=" + cachedVideoResolution
                                 + " vStage=" + builtVideoFallbackStage
+                                + " stageMs=" + stageFirstFrameMs
                                 + " switchToFrameMs=" + firstFrameDeltaMs
                                 + " audioToFrameMs=" + avDeltaMs
+                                + " stableReady=" + hasReachedReadyForCurrentMedia
                 );
                 if (hasReachedReadyForCurrentMedia) {
                     saveVerifiedChannelProfileIfReady();
+                    recordVerifiedHostFfmpegHintIfNeeded();
                 }
             }
 
@@ -2904,16 +3125,51 @@ public class AchourNativePlayerView extends FrameLayout {
                     startupBytesLoaded += loadEventInfo.bytesLoaded;
                     lastStartupProgressAtMs = System.currentTimeMillis();
                 }
-                if (AchourStreamUtils.KIND_HLS.equals(activeStreamKind)
-                        && mediaLoadData != null
-                        && mediaLoadData.dataType == C.DATA_TYPE_MANIFEST
-                        && loadEventInfo.uri != null) {
+                long elapsedMs = elapsedSinceAttemptStartMs();
+                if (mediaLoadData != null && mediaLoadData.dataType == C.DATA_TYPE_MANIFEST && loadEventInfo.uri != null) {
                     String loadedUri = normalizeVariantUrl(loadEventInfo.uri.toString());
-                    if (!loadedUri.isEmpty()
-                            && AchourStreamUtils.isDifferentHlsSubPlaylistUrl(loadedUri, currentUrl)
-                            && !isDeadHlsVariant(loadedUri)) {
-                        lastObservedHlsVariantUrl = loadedUri;
+                    if (AchourStreamUtils.KIND_HLS.equals(activeStreamKind)) {
+                        boolean isSub = AchourStreamUtils.isDifferentHlsSubPlaylistUrl(loadedUri, currentUrl);
+                        if (!isSub) {
+                            if (stageMasterPlaylistMs < 0L) {
+                                stageMasterPlaylistMs = elapsedMs;
+                                recordDiag(
+                                        "STAGE_MASTER_PLAYLIST",
+                                        "stageMs=" + stageMasterPlaylistMs
+                                                + " durMs=" + loadEventInfo.loadDurationMs
+                                                + " bytes=" + loadEventInfo.bytesLoaded,
+                                        true
+                                );
+                            }
+                        } else {
+                            if (!loadedUri.isEmpty() && !isDeadHlsVariant(loadedUri)) {
+                                lastObservedHlsVariantUrl = loadedUri;
+                            }
+                            if (stageSubPlaylistMs < 0L) {
+                                stageSubPlaylistMs = elapsedMs;
+                                recordDiag(
+                                        "STAGE_SUB_PLAYLIST",
+                                        "stageMs=" + stageSubPlaylistMs
+                                                + " durMs=" + loadEventInfo.loadDurationMs
+                                                + " bytes=" + loadEventInfo.bytesLoaded
+                                                + " uri=" + AchourStreamUtils.redactUrlForLog(loadedUri),
+                                        true
+                                );
+                            }
+                        }
                     }
+                } else if (mediaLoadData != null
+                        && mediaLoadData.dataType == C.DATA_TYPE_MEDIA
+                        && stageFirstSegmentMs < 0L
+                        && loadEventInfo.bytesLoaded > 0L) {
+                    stageFirstSegmentMs = elapsedMs;
+                    recordDiag(
+                            "STAGE_FIRST_SEGMENT",
+                            "stageMs=" + stageFirstSegmentMs
+                                    + " durMs=" + loadEventInfo.loadDurationMs
+                                    + " bytes=" + loadEventInfo.bytesLoaded,
+                            true
+                    );
                 }
                 refreshStartupProgressSnapshot();
                 if (loadEventInfo.loadDurationMs >= 1500L) {
@@ -3317,6 +3573,9 @@ public class AchourNativePlayerView extends FrameLayout {
                                 if (targetStage > prevStage) {
                                     videoFallbackStage = targetStage;
                                     rememberVideoStageForCurrentChannel(videoFallbackStage);
+                                    if (targetStage >= AchourRenderersFactory.VIDEO_STAGE_FFMPEG_PREFER) {
+                                        currentChannelEscalatedFromMediaCodecFailure = true;
+                                    }
                                 }
                                 recordDiag(
                                         "HLS_VIDEO_DECODER_RECOVERY",
@@ -3328,6 +3587,7 @@ public class AchourNativePlayerView extends FrameLayout {
                                                 + " mtk=" + isMtkContext
                                                 + " c2Android=" + isC2AndroidFailure
                                                 + " channelScoped=true"
+                                                + " remembered=" + (currentRememberedHintLabel.isEmpty() ? "none" : currentRememberedHintLabel)
                                                 + " ffmpegAvail=" + ffmpegAvailable
                                                 + " ffmpegSupports=" + ffmpegSupportsMime
                                                 + " ffmpegVerified=" + ffmpegVerified
@@ -3342,6 +3602,12 @@ public class AchourNativePlayerView extends FrameLayout {
                                 retryTargetGeneration = playbackGeneration;
                                 mainHandler.postDelayed(retryRunnable, 100L);
                                 return;
+                            }
+
+                            if (currentChannelUsedHostFfmpegHint && !currentMatchedFfmpegHintKey.isEmpty()) {
+                                invalidateHostFfmpegHint(getContext(), currentMatchedFfmpegHintKey);
+                                currentChannelUsedHostFfmpegHint = false;
+                                currentMatchedFfmpegHintKey = "";
                             }
 
                             if (ffmpegSupportsMime) {
@@ -3546,7 +3812,32 @@ public class AchourNativePlayerView extends FrameLayout {
                     refreshPositionSnapshot();
                     refreshTrackSnapshots();
                     refreshVideoResolution();
+                    if (stageReadyMs < 0L) {
+                        stageReadyMs = elapsedSinceAttemptStartMs();
+                        recordDiag(
+                                "STARTUP_TIMING_SUMMARY",
+                                "masterMs=" + stageMasterPlaylistMs
+                                        + " subMs=" + stageSubPlaylistMs
+                                        + " variantMs=" + stageVariantSelectedMs
+                                        + " firstSegMs=" + stageFirstSegmentMs
+                                        + " tracksMs=" + stageTracksDetectedMs
+                                        + " vDecMs=" + stageVideoDecoderMs
+                                        + " aDecMs=" + stageAudioDecoderMs
+                                        + " firstFrameMs=" + stageFirstFrameMs
+                                        + " readyMs=" + stageReadyMs
+                                        + " probeMs=" + lastVariantProbeElapsedMs
+                                        + " alive=" + lastVariantProbeAliveCount
+                                        + " dead=" + lastVariantProbeDeadCount
+                                        + " bufMs=" + cachedTotalBufferedMs
+                                        + " vDec=" + cachedVideoDecoderName
+                                        + " remembered=" + (currentRememberedHintLabel.isEmpty() ? "none" : currentRememberedHintLabel)
+                                        + " qMode=" + globalQualityMode
+                                        + ("manual".equals(globalQualityMode) ? "(" + globalQualityHeight + "p)" : ""),
+                                true
+                        );
+                    }
                     saveVerifiedChannelProfileIfReady();
+                    recordVerifiedHostFfmpegHintIfNeeded();
                     scheduleSilentAudioCheckIfNeeded();
 
                 } else if (playbackState == Player.STATE_ENDED) {
@@ -3601,6 +3892,15 @@ public class AchourNativePlayerView extends FrameLayout {
                     if (!tracks.getGroups().isEmpty()) {
                         startupTracksDetected = true;
                         lastStartupProgressAtMs = System.currentTimeMillis();
+                        if (stageTracksDetectedMs < 0L) {
+                            stageTracksDetectedMs = elapsedSinceAttemptStartMs();
+                            recordDiag(
+                                    "STAGE_TRACKS_DETECTED",
+                                    "stageMs=" + stageTracksDetectedMs
+                                            + " groups=" + tracks.getGroups().size(),
+                                    true
+                            );
+                        }
                     }
                     for (Tracks.Group g : tracks.getGroups()) {
                         if (g.length <= 0) continue;
@@ -3625,6 +3925,7 @@ public class AchourNativePlayerView extends FrameLayout {
                         }
                     }
                 }
+                applyGlobalVideoQualityIfNeeded();
                 refreshTrackSnapshots();
                 refreshStartupProgressSnapshot();
                 if (hasReachedReadyForCurrentMedia) {
@@ -3994,6 +4295,417 @@ public class AchourNativePlayerView extends FrameLayout {
         channelProfileSavedForCurrentMedia = true;
     }
 
+    private long elapsedSinceAttemptStartMs() {
+        long start = attemptStartMonoMs;
+        if (start <= 0L) return -1L;
+        return Math.max(0L, SystemClock.elapsedRealtime() - start);
+    }
+
+    private void resetStageTimings() {
+        attemptStartMonoMs = SystemClock.elapsedRealtime();
+        stageMasterPlaylistMs = -1L;
+        stageSubPlaylistMs = -1L;
+        stageVariantSelectedMs = -1L;
+        stageFirstSegmentMs = -1L;
+        stageTracksDetectedMs = -1L;
+        stageVideoDecoderMs = -1L;
+        stageAudioDecoderMs = -1L;
+        stageFirstFrameMs = -1L;
+        stageReadyMs = -1L;
+        lastVariantProbeAliveCount = 0;
+        lastVariantProbeDeadCount = 0;
+        lastVariantProbeElapsedMs = -1L;
+    }
+
+    private static void ensurePlayerPrefsLoaded(@Nullable Context context) {
+        if (playerPrefsLoaded || context == null) return;
+        synchronized (AchourNativePlayerView.class) {
+            if (playerPrefsLoaded) return;
+            try {
+                SharedPreferences sp = context.getApplicationContext()
+                        .getSharedPreferences(PLAYER_PREFS_NAME, Context.MODE_PRIVATE);
+                String mode = sp.getString(PREF_GLOBAL_QUALITY_MODE, "auto");
+                globalQualityMode = "manual".equalsIgnoreCase(mode) ? "manual" : "auto";
+                globalQualityHeight = Math.max(0, sp.getInt(PREF_GLOBAL_QUALITY_HEIGHT, 0));
+                globalQualityBitrate = Math.max(0, sp.getInt(PREF_GLOBAL_QUALITY_BITRATE, 0));
+                String lbl = sp.getString(PREF_GLOBAL_QUALITY_LABEL, "");
+                globalQualityLabel = lbl != null ? lbl : "";
+
+                String rawHints = sp.getString(PREF_FFMPEG_HOST_SIGS, "[]");
+                long now = System.currentTimeMillis();
+                JSONArray arr = new JSONArray(rawHints);
+                synchronized (ffmpegHostHintBySignature) {
+                    ffmpegHostHintBySignature.clear();
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject o = arr.optJSONObject(i);
+                        if (o == null) continue;
+                        String key = o.optString("key", "");
+                        int stage = o.optInt("stage", 0);
+                        long savedAt = o.optLong("savedAtMs", 0L);
+                        if (key.isEmpty() || stage < AchourRenderersFactory.VIDEO_STAGE_FFMPEG_PREFER) continue;
+                        FfmpegHostHint hint = new FfmpegHostHint(
+                                key,
+                                o.optString("host", ""),
+                                o.optString("mime", ""),
+                                o.optString("resTier", "unk"),
+                                o.optString("fpsBucket", "unk"),
+                                stage,
+                                savedAt
+                        );
+                        if (hint.isValid(now)) {
+                            ffmpegHostHintBySignature.put(key, hint);
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            playerPrefsLoaded = true;
+        }
+    }
+
+    public static void saveGlobalQualityPreference(
+            @Nullable Context context,
+            String mode,
+            int height,
+            int bitrate,
+            String label
+    ) {
+        String safeMode = "manual".equalsIgnoreCase(mode) ? "manual" : "auto";
+        int safeH = "manual".equals(safeMode) ? Math.max(0, height) : 0;
+        int safeBr = "manual".equals(safeMode) ? Math.max(0, bitrate) : 0;
+        String safeLabel = ("manual".equals(safeMode) && label != null) ? label.trim() : "";
+        globalQualityMode = safeMode;
+        globalQualityHeight = safeH;
+        globalQualityBitrate = safeBr;
+        globalQualityLabel = safeLabel;
+        if (context == null) return;
+        try {
+            context.getApplicationContext()
+                    .getSharedPreferences(PLAYER_PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(PREF_GLOBAL_QUALITY_MODE, safeMode)
+                    .putInt(PREF_GLOBAL_QUALITY_HEIGHT, safeH)
+                    .putInt(PREF_GLOBAL_QUALITY_BITRATE, safeBr)
+                    .putString(PREF_GLOBAL_QUALITY_LABEL, safeLabel)
+                    .apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    public static String loadGlobalQualityPreferenceJson(@Nullable Context context) {
+        ensurePlayerPrefsLoaded(context);
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("mode", globalQualityMode);
+            obj.put("height", globalQualityHeight);
+            obj.put("bitrate", globalQualityBitrate);
+            obj.put("label", globalQualityLabel);
+            return obj.toString();
+        } catch (Exception ignored) {
+            return "{\"mode\":\"auto\",\"height\":0,\"bitrate\":0,\"label\":\"\"}";
+        }
+    }
+
+    public String getGlobalVideoQualityJson() {
+        return loadGlobalQualityPreferenceJson(getContext());
+    }
+
+    public void setGlobalVideoQuality(String mode, int height, int bitrate, String label) {
+        saveGlobalQualityPreference(getContext(), mode, height, bitrate, label);
+        lastAppliedGlobalQualityGen = -1;
+        applyGlobalVideoQualityIfNeeded();
+        refreshTrackSnapshots();
+    }
+
+    private static String computeResTier(int height) {
+        if (height <= 0) return "unk";
+        if (height >= 1440) return "uhd";
+        if (height >= 1000) return "fhd";
+        if (height >= 650) return "hd";
+        return "sd";
+    }
+
+    private static String computeFpsBucket(float fps) {
+        if (fps <= 0f) return "unk";
+        if (fps >= 55f) return "60";
+        if (fps >= 45f) return "50";
+        if (fps >= 26f) return "30";
+        if (fps >= 20f) return "25";
+        return "low";
+    }
+
+    private static int parseHeightFromResolution(String res) {
+        if (res == null || res.isEmpty()) return 0;
+        int xIdx = res.indexOf('x');
+        if (xIdx < 0 || xIdx + 1 >= res.length()) return 0;
+        try {
+            return Integer.parseInt(res.substring(xIdx + 1).trim());
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
+    private static String normalizeMimeToken(String mime) {
+        if (mime == null) return "";
+        String lower = mime.trim().toLowerCase(Locale.ROOT);
+        int sp = lower.indexOf(' ');
+        if (sp > 0) lower = lower.substring(0, sp);
+        return lower;
+    }
+
+    private static FfmpegHostHint lookupHostFfmpegHint(String url, String mime, int height, float fps) {
+        String host = extractHostSafe(url);
+        String normMime = normalizeMimeToken(mime);
+        if (host.isEmpty() || normMime.isEmpty()) return null;
+        String resTier = computeResTier(height);
+        String fpsBucket = computeFpsBucket(fps);
+        long now = System.currentTimeMillis();
+        String exactKey = host + "|" + normMime + "|" + resTier + "|" + fpsBucket;
+        String hostMimeFpsKey = host + "|" + normMime + "|" + fpsBucket;
+        synchronized (ffmpegHostHintBySignature) {
+            FfmpegHostHint exact = ffmpegHostHintBySignature.get(exactKey);
+            if (exact != null) {
+                if (exact.isValid(now)) return exact;
+                ffmpegHostHintBySignature.remove(exactKey);
+            }
+            if (!"unk".equals(fpsBucket)) {
+                FfmpegHostHint byFps = ffmpegHostHintBySignature.get(hostMimeFpsKey);
+                if (byFps != null) {
+                    if (byFps.isValid(now)) return byFps;
+                    ffmpegHostHintBySignature.remove(hostMimeFpsKey);
+                }
+            }
+        }
+        return null;
+    }
+
+    private static void persistHostFfmpegHints(@Nullable Context context) {
+        if (context == null) return;
+        JSONArray arr = new JSONArray();
+        long now = System.currentTimeMillis();
+        synchronized (ffmpegHostHintBySignature) {
+            for (FfmpegHostHint h : ffmpegHostHintBySignature.values()) {
+                if (h == null || !h.isValid(now)) continue;
+                try {
+                    JSONObject o = new JSONObject();
+                    o.put("key", h.key);
+                    o.put("host", h.host);
+                    o.put("mime", h.mime);
+                    o.put("resTier", h.resTier);
+                    o.put("fpsBucket", h.fpsBucket);
+                    o.put("stage", h.stage);
+                    o.put("savedAtMs", h.savedAtMs);
+                    arr.put(o);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        try {
+            context.getApplicationContext()
+                    .getSharedPreferences(PLAYER_PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(PREF_FFMPEG_HOST_SIGS, arr.toString())
+                    .apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void invalidateHostFfmpegHint(@Nullable Context context, String key) {
+        if (key == null || key.isEmpty()) return;
+        boolean changed;
+        synchronized (ffmpegHostHintBySignature) {
+            changed = ffmpegHostHintBySignature.remove(key) != null;
+        }
+        if (changed) {
+            persistHostFfmpegHints(context);
+        }
+    }
+
+    private void recordVerifiedHostFfmpegHintIfNeeded() {
+        if (isMultiSlot || !currentChannelEscalatedFromMediaCodecFailure || !hasReachedReadyForCurrentMedia) {
+            return;
+        }
+        if (totalRenderedVideoFrames <= 0L) return;
+        String decLower = cachedVideoDecoderName != null ? cachedVideoDecoderName.toLowerCase(Locale.ROOT) : "";
+        if (!decLower.contains("ffmpeg")) return;
+        String host = extractHostSafe(currentUrl);
+        String mime = normalizeMimeToken(cachedVideoMime);
+        if (host.isEmpty() || mime.isEmpty()) return;
+        int height = parseHeightFromResolution(cachedVideoResolution);
+        String resTier = computeResTier(height);
+        String fpsBucket = computeFpsBucket(cachedVideoFps);
+        long now = System.currentTimeMillis();
+        String exactKey = host + "|" + mime + "|" + resTier + "|" + fpsBucket;
+        String hostMimeFpsKey = host + "|" + mime + "|" + fpsBucket;
+        synchronized (ffmpegHostHintBySignature) {
+            ffmpegHostHintBySignature.put(
+                    exactKey,
+                    new FfmpegHostHint(exactKey, host, mime, resTier, fpsBucket, AchourRenderersFactory.VIDEO_STAGE_FFMPEG_PREFER, now)
+            );
+            if (!"unk".equals(fpsBucket)) {
+                ffmpegHostHintBySignature.put(
+                        hostMimeFpsKey,
+                        new FfmpegHostHint(hostMimeFpsKey, host, mime, "any", fpsBucket, AchourRenderersFactory.VIDEO_STAGE_FFMPEG_PREFER, now)
+                );
+            }
+        }
+        persistHostFfmpegHints(getContext());
+        currentChannelEscalatedFromMediaCodecFailure = false;
+        recordDiag("FFMPEG_HOST_HINT_SAVED", "exact=" + exactKey + " hostFps=" + hostMimeFpsKey, true);
+    }
+
+    private static CachedMasterVariants getCachedMasterVariants(String masterUrl) {
+        String key = normalizeVariantUrl(masterUrl);
+        if (key.isEmpty()) return null;
+        long now = System.currentTimeMillis();
+        synchronized (masterVariantCacheByUrl) {
+            CachedMasterVariants entry = masterVariantCacheByUrl.get(key);
+            if (entry == null) return null;
+            if (!entry.isValid(now)) {
+                masterVariantCacheByUrl.remove(key);
+                return null;
+            }
+            return entry;
+        }
+    }
+
+    private static void saveCachedMasterVariants(String masterUrl, List<String> aliveUrls) {
+        String key = normalizeVariantUrl(masterUrl);
+        if (key.isEmpty() || aliveUrls == null || aliveUrls.isEmpty()) return;
+        synchronized (masterVariantCacheByUrl) {
+            masterVariantCacheByUrl.put(key, new CachedMasterVariants(new ArrayList<>(aliveUrls), System.currentTimeMillis()));
+        }
+    }
+
+    public boolean isSameActiveLivePlayback(@Nullable String url) {
+        if (url == null || url.trim().isEmpty() || !currentIsLive || isMultiSlot || player == null) {
+            return false;
+        }
+        String trimmed = url.trim();
+        boolean sameUrl = trimmed.equals(originalRequestedUrl) || trimmed.equals(currentUrl);
+        if (!sameUrl) return false;
+        int state = player.getPlaybackState();
+        if (state == Player.STATE_IDLE || state == Player.STATE_ENDED || cachedHasError) {
+            return false;
+        }
+        return cachedIsPlaying || hasReachedReadyForCurrentMedia || firstVideoFrameMs > 0L || state == Player.STATE_BUFFERING;
+    }
+
+    private int findBestMatchingVariantIndex(List<HlsVariantInfo> variants) {
+        if (variants == null || variants.isEmpty() || !"manual".equals(globalQualityMode)) {
+            return -1;
+        }
+        int targetH = globalQualityHeight;
+        int targetBr = globalQualityBitrate;
+        int exactIdx = -1;
+        int exactBrDiff = Integer.MAX_VALUE;
+        int lowerIdx = -1;
+        int lowerHeight = -1;
+        int higherIdx = -1;
+        int higherHeight = Integer.MAX_VALUE;
+        int closestBrIdx = -1;
+        int closestBrDiff = Integer.MAX_VALUE;
+
+        for (int i = 0; i < variants.size(); i++) {
+            HlsVariantInfo v = variants.get(i);
+            if (v == null || isDeadHlsVariant(v.url)) continue;
+            if (targetBr > 0 && v.bitrate > 0) {
+                int bd = Math.abs(v.bitrate - targetBr);
+                if (bd < closestBrDiff) {
+                    closestBrDiff = bd;
+                    closestBrIdx = i;
+                }
+            }
+            if (targetH > 0 && v.height > 0) {
+                if (v.height == targetH) {
+                    int bd = (targetBr > 0 && v.bitrate > 0) ? Math.abs(v.bitrate - targetBr) : 0;
+                    if (bd < exactBrDiff) {
+                        exactBrDiff = bd;
+                        exactIdx = i;
+                    }
+                } else if (v.height < targetH && v.height > lowerHeight) {
+                    lowerHeight = v.height;
+                    lowerIdx = i;
+                } else if (v.height > targetH && v.height < higherHeight) {
+                    higherHeight = v.height;
+                    higherIdx = i;
+                }
+            }
+        }
+        if (exactIdx >= 0) return exactIdx;
+        if (lowerIdx >= 0) return lowerIdx;
+        if (higherIdx >= 0) return higherIdx;
+        if (targetBr > 0 && closestBrIdx >= 0) return closestBrIdx;
+        return -1;
+    }
+
+    private void applyGlobalVideoQualityIfNeeded() {
+        if (player == null || isMultiSlot) return;
+        if (!"manual".equals(globalQualityMode)) {
+            if (selectedVideoQualityIndex != -1) {
+                applyVideoQualitySelectionInternal(-1, false);
+            }
+            return;
+        }
+        if (lastAppliedGlobalQualityGen == playbackGeneration && selectedVideoQualityIndex >= 0) {
+            return;
+        }
+        List<Tracks.Group> videoGroups = getGroupsForType(C.TRACK_TYPE_VIDEO);
+        if (videoGroups.isEmpty()) return;
+
+        List<HlsVariantInfo> masterVariants = activeMasterVariants;
+        if (!masterVariants.isEmpty()) {
+            int matchIdx = findBestMatchingVariantIndex(masterVariants);
+            if (matchIdx >= 0) {
+                lastAppliedGlobalQualityGen = playbackGeneration;
+                applyVideoQualitySelectionInternal(matchIdx, false);
+            }
+            return;
+        }
+
+        // Direct tracks fallback (DASH / VOD)
+        int targetH = globalQualityHeight;
+        int targetBr = globalQualityBitrate;
+        int cursor = 0;
+        int exactIdx = -1;
+        int lowerIdx = -1;
+        int lowerH = -1;
+        int higherIdx = -1;
+        int higherH = Integer.MAX_VALUE;
+        int brIdx = -1;
+        int brDiff = Integer.MAX_VALUE;
+        for (Tracks.Group g : videoGroups) {
+            for (int ti = 0; ti < g.length; ti++) {
+                Format f = g.getTrackFormat(ti);
+                int id = cursor++;
+                if (f == null || !g.isTrackSupported(ti)) continue;
+                int br = f.peakBitrate > 0 ? f.peakBitrate : Math.max(0, f.bitrate);
+                if (targetBr > 0 && br > 0) {
+                    int d = Math.abs(br - targetBr);
+                    if (d < brDiff) {
+                        brDiff = d;
+                        brIdx = id;
+                    }
+                }
+                if (targetH > 0 && f.height > 0) {
+                    if (f.height == targetH) exactIdx = id;
+                    else if (f.height < targetH && f.height > lowerH) {
+                        lowerH = f.height;
+                        lowerIdx = id;
+                    } else if (f.height > targetH && f.height < higherH) {
+                        higherH = f.height;
+                        higherIdx = id;
+                    }
+                }
+            }
+        }
+        int chosen = exactIdx >= 0 ? exactIdx : (lowerIdx >= 0 ? lowerIdx : (higherIdx >= 0 ? higherIdx : brIdx));
+        if (chosen >= 0) {
+            lastAppliedGlobalQualityGen = playbackGeneration;
+            applyVideoQualitySelectionInternal(chosen, false);
+        }
+    }
+
     private static void rememberSessionVideoStage(String url, int stage) {
         if (url == null || stage <= 0) return;
         String key = url.trim();
@@ -4145,6 +4857,12 @@ public class AchourNativePlayerView extends FrameLayout {
         lastObservedHlsVariantUrl = "";
         channelProfileSavedForCurrentMedia = false;
         currentChannelProfileHit = false;
+        currentChannelEscalatedFromMediaCodecFailure = false;
+        currentChannelUsedHostFfmpegHint = false;
+        currentMatchedFfmpegHintKey = "";
+        currentRememberedHintLabel = "";
+        lastAppliedGlobalQualityGen = -1;
+        resetStageTimings();
         lastMasterVariantCount.set(0);
         mainHandler.removeCallbacks(deferredErrorRetryRunnable);
         mainHandler.removeCallbacks(deferredStartupFailureRunnable);
@@ -4178,6 +4896,7 @@ public class AchourNativePlayerView extends FrameLayout {
             }
             if (profile != null) {
                 currentChannelProfileHit = true;
+                currentRememberedHintLabel = "profile(" + profile.streamKind + ")";
                 if (incomingIsPublicM3u
                         && AchourStreamUtils.KIND_AMBIGUOUS.equals(AchourStreamUtils.detectStreamTypeFromUrl(targetUrl))
                         && (AchourStreamUtils.KIND_HLS.equals(profile.streamKind)
@@ -4200,6 +4919,25 @@ public class AchourNativePlayerView extends FrameLayout {
                             )
                     )
             );
+            // Consult smart host+MIME+res+FPS FFmpeg cache when channel profile has verified codec metadata
+            if (rVideo < AchourRenderersFactory.VIDEO_STAGE_FFMPEG_PREFER
+                    && profile != null
+                    && !profile.videoMime.isEmpty()) {
+                FfmpegHostHint hostHint = lookupHostFfmpegHint(
+                        targetUrl,
+                        profile.videoMime,
+                        parseHeightFromResolution(profile.lastResolution),
+                        0f
+                );
+                if (hostHint != null) {
+                    rVideo = AchourRenderersFactory.VIDEO_STAGE_FFMPEG_PREFER;
+                    currentChannelUsedHostFfmpegHint = true;
+                    currentMatchedFfmpegHintKey = hostHint.key;
+                    currentRememberedHintLabel = "ffmpeg_host_sig(" + hostHint.key + ")";
+                }
+            } else if (rVideo >= AchourRenderersFactory.VIDEO_STAGE_FFMPEG_PREFER) {
+                currentRememberedHintLabel = "channel_ffmpeg(vStage=" + rVideo + ")";
+            }
             int rAudio = Math.max(
                     profileAudioStage,
                     Math.max(
@@ -4342,12 +5080,14 @@ public class AchourNativePlayerView extends FrameLayout {
         stopLiveVideoFreezeWatchdog();
 
         // Lock out stale tracked HTTP calls and tear down previous playback BEFORE advancing generation and resetting probe state.
-        activeHttpSessionGeneration = -1;
         if (!isMultiSlot) {
             boolean shouldStopBeforeSwitch = isFallbackAttempt
                     || !isLiveStream
                     || hadPreviousError
                     || isPublicM3uSwitch;
+            if (shouldStopBeforeSwitch) {
+                activeHttpSessionGeneration = -1;
+            }
             if (player != null && shouldStopBeforeSwitch) {
                 try {
                     player.setPlayWhenReady(false);
@@ -4358,7 +5098,7 @@ public class AchourNativePlayerView extends FrameLayout {
                 } catch (Exception ignored) {
                 }
             }
-            cancelAllTrackedHttpCalls();
+            cancelAllTrackedHttpCalls(isFallbackAttempt ? "INTERNAL_FALLBACK" : "USER_CHANNEL_SWITCH");
         }
 
         playbackGeneration++;
@@ -4507,7 +5247,8 @@ public class AchourNativePlayerView extends FrameLayout {
                 || builtVideoFallbackStage != videoFallbackStage
                 || builtAudioFallbackStage != audioFallbackStage
                 || needsTextureSwap) {
-            buildExoPlayer(getContext(), isLiveStream);
+            // Keep the single generation ID already incremented by setMediaInternal() to prevent ID conflicts
+            buildExoPlayer(getContext(), isLiveStream, false);
         }
 
         if (player == null) {
@@ -4912,9 +5653,9 @@ public class AchourNativePlayerView extends FrameLayout {
         streamProbeTracker.reset(playbackGeneration, allowProbePeek, allowHlsSameOriginQueryFallback);
 
         if (!isMultiSlot) {
-            cancelStaleHttpCallsBefore(playbackGeneration);
-            boolean shouldEvictIdleConnections = isFallbackAttempt
-                    || (isPublicM3uSwitch && (!previousWasReady || hadPreviousError));
+            cancelStaleHttpCallsBefore(playbackGeneration, isFallbackAttempt ? "INTERNAL_FALLBACK" : "USER_CHANNEL_SWITCH");
+            // Keep OkHttp TLS/HTTP2 keep-alive pool warm across normal switches; only evict idle connections after real errors
+            boolean shouldEvictIdleConnections = isFallbackAttempt && hadPreviousError;
             if (shouldEvictIdleConnections) {
                 evictSinglePlayerIdleConnections();
             }
@@ -5026,9 +5767,11 @@ public class AchourNativePlayerView extends FrameLayout {
             currentVolume = effectiveVolume;
             if (isLiveStream && !isMultiSlot) {
                 try {
-                    String remKind = isPublicM3u && AchourStreamUtils.KIND_AMBIGUOUS.equals(urlDetectedKind)
-                            ? getRememberedPublicKind(trimmedUrl)
-                            : null;
+                    String remKind = !currentRememberedHintLabel.isEmpty()
+                            ? currentRememberedHintLabel
+                            : (isPublicM3u && AchourStreamUtils.KIND_AMBIGUOUS.equals(urlDetectedKind)
+                                ? getRememberedPublicKind(trimmedUrl)
+                                : null);
                     AchourDiagnosticStore.getInstance(getContext().getApplicationContext()).startChannelAttempt(
                             playbackGeneration,
                             currentRequestId,
@@ -5256,6 +5999,10 @@ public class AchourNativePlayerView extends FrameLayout {
     }
 
     public void setVideoQuality(int qualityIndex) {
+        applyVideoQualitySelectionInternal(qualityIndex, true);
+    }
+
+    private void applyVideoQualitySelectionInternal(int qualityIndex, boolean persistGlobally) {
         if (player == null || isMultiSlot) return;
 
         try {
@@ -5269,9 +6016,12 @@ public class AchourNativePlayerView extends FrameLayout {
             if (qualityIndex < 0) {
                 selectedVideoQualityIndex = -1;
                 lastSelectedVideoQualityUrl = "";
+                if (persistGlobally) {
+                    saveGlobalQualityPreference(getContext(), "auto", 0, 0, "");
+                }
                 player.setTrackSelectionParameters(builder.build());
                 refreshTrackSnapshots();
-                recordDiag("VIDEO_QUALITY_SELECT", "mode=AUTO", true);
+                recordDiag("VIDEO_QUALITY_SELECT", "mode=AUTO persist=" + persistGlobally, true);
                 return;
             }
 
@@ -5285,6 +6035,15 @@ public class AchourNativePlayerView extends FrameLayout {
                     player.setTrackSelectionParameters(builder.build());
                     refreshTrackSnapshots();
                     return;
+                }
+                if (persistGlobally) {
+                    saveGlobalQualityPreference(
+                            getContext(),
+                            "manual",
+                            target.height,
+                            target.bitrate,
+                            target.buildLabel(qualityIndex)
+                    );
                 }
                 int matchedGroup = -1;
                 int matchedTrack = -1;
@@ -5324,7 +6083,8 @@ public class AchourNativePlayerView extends FrameLayout {
                             "VIDEO_QUALITY_SELECT",
                             "mode=MANUAL idx=" + qualityIndex
                                     + " label=" + target.buildLabel(qualityIndex)
-                                    + " bitrate=" + target.bitrate,
+                                    + " bitrate=" + target.bitrate
+                                    + " persist=" + persistGlobally,
                             true
                     );
                 }
@@ -5336,6 +6096,13 @@ public class AchourNativePlayerView extends FrameLayout {
             for (Tracks.Group group : videoGroups) {
                 for (int ti = 0; ti < group.length; ti++) {
                     if (cursor == qualityIndex) {
+                        Format fmt = group.getTrackFormat(ti);
+                        if (persistGlobally && fmt != null) {
+                            int h = Math.max(0, fmt.height);
+                            int br = fmt.peakBitrate > 0 ? fmt.peakBitrate : Math.max(0, fmt.bitrate);
+                            String lbl = h > 0 ? (h + "p") : (br > 0 ? (br / 1000) + " kbps" : "");
+                            saveGlobalQualityPreference(getContext(), "manual", h, br, lbl);
+                        }
                         builder.addOverride(
                                 new TrackSelectionOverride(
                                         group.getMediaTrackGroup(),
@@ -5783,7 +6550,18 @@ public class AchourNativePlayerView extends FrameLayout {
             obj.put("deadVariantCount", excludedHlsVariantUrls.size());
             obj.put("activeQualityCount", activeMasterVariants.size());
             obj.put("selectedQuality", selectedVideoQualityIndex);
+            obj.put("globalQualityMode", globalQualityMode);
+            obj.put("globalQualityHeight", globalQualityHeight);
             obj.put("channelProfileHit", currentChannelProfileHit);
+            obj.put("firstFrameRendered", firstVideoFrameMs > 0L);
+            obj.put("stageMasterMs", stageMasterPlaylistMs);
+            obj.put("stageSubMs", stageSubPlaylistMs);
+            obj.put("stageVariantMs", stageVariantSelectedMs);
+            obj.put("stageFirstSegMs", stageFirstSegmentMs);
+            obj.put("stageTracksMs", stageTracksDetectedMs);
+            obj.put("stageVideoDecMs", stageVideoDecoderMs);
+            obj.put("stageFirstFrameMs", stageFirstFrameMs);
+            obj.put("stageReadyMs", stageReadyMs);
             return obj.toString();
         } catch (Exception ignored) {
             return "{}";
@@ -5863,7 +6641,7 @@ public class AchourNativePlayerView extends FrameLayout {
         sourceAspectRatio = 0.0f;
 
         if (!isMultiSlot) {
-            cancelAllTrackedHttpCalls();
+            cancelAllTrackedHttpCalls("STOP_AND_HIDE");
             evictSinglePlayerNetworkConnections();
         }
 
@@ -5954,7 +6732,7 @@ public class AchourNativePlayerView extends FrameLayout {
         stopLiveVideoFreezeWatchdog();
 
         if (!isMultiSlot) {
-            cancelAllTrackedHttpCalls();
+            cancelAllTrackedHttpCalls("PLAYER_RELEASE");
         }
         audioRecoveryScheduled = false;
         readyEpochMs = 0L;
@@ -6971,6 +7749,15 @@ public class AchourNativePlayerView extends FrameLayout {
             void onVariantsResolved(int generation, List<HlsVariantInfo> variants);
             void onDeadVariant(String variantUrl, long ttlMs, String reason);
             void onProbeSummary(String summary);
+            void onVariantSelectionComplete(
+                    int generation,
+                    boolean usedCache,
+                    int total,
+                    int kept,
+                    int aliveCount,
+                    int deadCount,
+                    long probeElapsedMs
+            );
         }
 
         private static final int PROBE_ALIVE = 1;
@@ -7090,13 +7877,62 @@ public class AchourNativePlayerView extends FrameLayout {
                 }
 
                 final int gen = bridge.getGeneration();
+                final String masterKey = uri != null ? normalizeVariantUrl(uri.toString()) : "";
+                final CachedMasterVariants cachedMaster = !masterKey.isEmpty() ? getCachedMasterVariants(masterKey) : null;
+                boolean usedCachedMaster = false;
+                int probeAliveCount = 0;
+                int probeDeadCount = 0;
+                long probeElapsedMs = -1L;
+                final int[] statuses = new int[totalVariants];
+
+                if (cachedMaster != null && !cachedMaster.aliveUrls.isEmpty()) {
+                    Set<String> aliveSet = new HashSet<>(cachedMaster.aliveUrls);
+                    int matchedAlive = 0;
+                    for (int idx : candidateIndices) {
+                        if (aliveSet.contains(variantUrls[idx]) && !isDeadHlsVariant(variantUrls[idx])) {
+                            statuses[idx] = PROBE_ALIVE;
+                            matchedAlive++;
+                        } else {
+                            statuses[idx] = PROBE_DEAD_TEMP;
+                        }
+                    }
+                    if (matchedAlive > 0) {
+                        usedCachedMaster = true;
+                        probeAliveCount = matchedAlive;
+                        probeDeadCount = Math.max(0, totalVariants - matchedAlive);
+                        probeElapsedMs = 0L;
+                    }
+                }
+
+                // Prioritize global preferred quality (e.g., 360p) first so it's validated immediately!
+                if (!usedCachedMaster && "manual".equals(globalQualityMode) && candidateIndices.size() > 1) {
+                    int targetH = globalQualityHeight;
+                    int bestPrefPos = -1;
+                    int bestHeightDiff = Integer.MAX_VALUE;
+                    for (int i = 0; i < candidateIndices.size(); i++) {
+                        HlsMultivariantPlaylist.Variant v = mv.variants.get(candidateIndices.get(i));
+                        if (v != null && v.format != null && v.format.height > 0 && targetH > 0) {
+                            int diff = Math.abs(v.format.height - targetH);
+                            if (diff < bestHeightDiff) {
+                                bestHeightDiff = diff;
+                                bestPrefPos = i;
+                            }
+                        }
+                    }
+                    if (bestPrefPos > 0) {
+                        Integer moved = candidateIndices.remove(bestPrefPos);
+                        candidateIndices.add(0, moved);
+                    }
+                }
+
                 final OkHttpClient baseClient = bridge.getOkHttpClient();
-                final boolean doParallelProbe = bridge.isProbeEnabled()
+                final boolean doParallelProbe = !usedCachedMaster
+                        && bridge.isProbeEnabled()
                         && baseClient != null
                         && candidateIndices.size() > 1;
 
-                final int[] statuses = new int[totalVariants];
                 if (doParallelProbe) {
+                    long[] probeStats = new long[3];
                     runParallelVariantProbe(
                             gen,
                             baseClient,
@@ -7104,21 +7940,18 @@ public class AchourNativePlayerView extends FrameLayout {
                             bridge.getHeaders(),
                             variantUrls,
                             candidateIndices,
-                            statuses
+                            statuses,
+                            probeStats
                     );
-                } else {
+                    probeAliveCount = (int) probeStats[0];
+                    probeDeadCount = (int) probeStats[1];
+                    probeElapsedMs = probeStats[2];
+                } else if (!usedCachedMaster) {
                     for (int idx : candidateIndices) {
                         statuses[idx] = PROBE_UNKNOWN;
                     }
                 }
 
-                // Build final kept variant list:
-                // - Prefer verified ALIVE variants whenever at least one is found.
-                // - Strip any PROVEN DEAD (404/410/invalid/dead-segment) variants.
-                // - Never drop slow-but-unproven variants on healthy streams if no variant failed,
-                //   but when >=1 variant is verified ALIVE and others are DEAD, keep alive + unknown
-                //   ONLY if they weren't proven dead — wait: for 19 dead + 1 alive, all 19 are DEAD
-                //   so ONLY the 1 alive variant remains!
                 List<Integer> aliveIndices = new ArrayList<>(candidateIndices.size());
                 List<Integer> nonDeadIndices = new ArrayList<>(candidateIndices.size());
                 for (int idx : candidateIndices) {
@@ -7132,16 +7965,19 @@ public class AchourNativePlayerView extends FrameLayout {
 
                 List<Integer> keptVariantIndices;
                 if (!aliveIndices.isEmpty()) {
-                    // When at least one variant passed both playlist AND segment byte validation,
-                    // keep all verified alive variants (in original playlist order) so Media3 ABR
-                    // and the manual quality menu contain ONLY playable variants!
                     Collections.sort(aliveIndices);
                     keptVariantIndices = aliveIndices;
+                    if (!masterKey.isEmpty()) {
+                        List<String> aliveUrlList = new ArrayList<>(aliveIndices.size());
+                        for (int idx : aliveIndices) {
+                            aliveUrlList.add(variantUrls[idx]);
+                        }
+                        saveCachedMasterVariants(masterKey, aliveUrlList);
+                    }
                 } else if (!nonDeadIndices.isEmpty()) {
                     Collections.sort(nonDeadIndices);
                     keptVariantIndices = nonDeadIndices;
                 } else {
-                    // Every variant failed: return original playlist so Media3 surfaces a clean error
                     bridge.onVariantsResolved(gen, Collections.emptyList());
                     return mv;
                 }
@@ -7151,6 +7987,16 @@ public class AchourNativePlayerView extends FrameLayout {
                     resolvedInfos.add(toVariantInfo(mv.variants.get(idx)));
                 }
                 bridge.onVariantsResolved(gen, resolvedInfos);
+
+                bridge.onVariantSelectionComplete(
+                        gen,
+                        usedCachedMaster,
+                        totalVariants,
+                        keptVariantIndices.size(),
+                        probeAliveCount,
+                        probeDeadCount,
+                        probeElapsedMs
+                );
 
                 if (keptVariantIndices.size() == totalVariants) {
                     return mv;
@@ -7192,7 +8038,8 @@ public class AchourNativePlayerView extends FrameLayout {
                 Map<String, String> headers,
                 String[] variantUrls,
                 List<Integer> candidateIndices,
-                int[] statuses
+                int[] statuses,
+                long[] outStats
         ) {
             final long startMs = System.currentTimeMillis();
             final long hardDeadlineMs = startMs + VARIANT_PROBE_MAX_BUDGET_MS;
@@ -7304,6 +8151,11 @@ public class AchourNativePlayerView extends FrameLayout {
             }
 
             long elapsedMs = System.currentTimeMillis() - startMs;
+            if (outStats != null && outStats.length >= 3) {
+                outStats[0] = aliveCount;
+                outStats[1] = deadCount;
+                outStats[2] = elapsedMs;
+            }
             bridge.onProbeSummary(
                     "total=" + variantUrls.length
                             + " probed=" + candidateIndices.size()

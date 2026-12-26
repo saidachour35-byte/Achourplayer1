@@ -357,11 +357,34 @@ public class AchourNativeBridge {
                     && lastBoundY == 0
                     && lastBoundW == ViewGroup.LayoutParams.MATCH_PARENT
                     && lastBoundH == ViewGroup.LayoutParams.MATCH_PARENT) {
+                if (playerView.isSameActiveLivePlayback(url)) {
+                    return;
+                }
                 playerView.setMedia(url, options);
                 return;
             }
             ViewGroup rootView = (ViewGroup) activity.getWindow().getDecorView().findViewById(android.R.id.content);
             int[] bounds = calculateBounds(rootView, x, y, width, height);
+            if (playerView != null
+                    && playerView.getParent() != null
+                    && playerView.getVisibility() == View.VISIBLE
+                    && playerView.isSameActiveLivePlayback(url)) {
+                FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) playerView.getLayoutParams();
+                if (params != null && (bounds[0] != lastBoundX || bounds[1] != lastBoundY
+                        || bounds[2] != lastBoundW || bounds[3] != lastBoundH)) {
+                    params.gravity = Gravity.TOP | Gravity.LEFT;
+                    params.leftMargin = bounds[0];
+                    params.topMargin = bounds[1];
+                    params.width = bounds[2];
+                    params.height = bounds[3];
+                    lastBoundX = bounds[0];
+                    lastBoundY = bounds[1];
+                    lastBoundW = bounds[2];
+                    lastBoundH = bounds[3];
+                    playerView.setLayoutParams(params);
+                }
+                return;
+            }
             String currentMode = playerView != null ? playerView.getCurrentResizeMode() : "fit";
             showSinglePlayerWithRawBoundsOnUiThread(url, options, currentMode, bounds[0], bounds[1], bounds[2], bounds[3]);
         });
@@ -510,6 +533,18 @@ public class AchourNativeBridge {
     }
 
     @JavascriptInterface
+    public void setGlobalVideoQuality(String mode, int height, int bitrate, String label) {
+        mainHandler.post(() -> {
+            AchourNativePlayerView pv = playerView;
+            if (pv != null) {
+                pv.setGlobalVideoQuality(mode, height, bitrate, label);
+            } else {
+                AchourNativePlayerView.saveGlobalQualityPreference(activity, mode, height, bitrate, label);
+            }
+        });
+    }
+
+    @JavascriptInterface
     public void setSubtitleStyle(float fontSizeSp, String textColorHex, String bgMode) {
         mainHandler.post(() -> {
             AchourNativePlayerView pv = playerView;
@@ -565,6 +600,15 @@ public class AchourNativeBridge {
     public String getVideoQualities() {
         AchourNativePlayerView pv = playerView;
         return pv == null ? "[]" : pv.getCachedVideoQualities();
+    }
+
+    @JavascriptInterface
+    public String getGlobalVideoQuality() {
+        AchourNativePlayerView pv = playerView;
+        if (pv != null) {
+            return pv.getGlobalVideoQualityJson();
+        }
+        return AchourNativePlayerView.loadGlobalQualityPreferenceJson(activity);
     }
 
     @JavascriptInterface

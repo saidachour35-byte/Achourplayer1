@@ -49,6 +49,115 @@ import {
 } from '../utils/vodProgressService';
 import { isStalkerPlayableRef, acquireStalkerBackgroundPause } from '../utils/stalker';
 
+const GLOBAL_QUALITY_STORAGE_KEY = 'achour_global_video_quality_v1';
+
+interface GlobalVideoQualityPref {
+  mode: 'auto' | 'manual';
+  height: number;
+  bitrate: number;
+  label: string;
+}
+
+const DEFAULT_GLOBAL_QUALITY_PREF: GlobalVideoQualityPref = {
+  mode: 'auto',
+  height: 0,
+  bitrate: 0,
+  label: ''
+};
+
+function normalizeGlobalQualityPref(raw: any): GlobalVideoQualityPref {
+  if (!raw || typeof raw !== 'object') return { ...DEFAULT_GLOBAL_QUALITY_PREF };
+  const mode = String(raw.mode || '').toLowerCase() === 'manual' ? 'manual' : 'auto';
+  if (mode === 'auto') return { ...DEFAULT_GLOBAL_QUALITY_PREF };
+  return {
+    mode: 'manual',
+    height: Math.max(0, Number(raw.height) || 0),
+    bitrate: Math.max(0, Number(raw.bitrate) || 0),
+    label: typeof raw.label === 'string' ? raw.label.trim() : ''
+  };
+}
+
+function readGlobalQualityPref(): GlobalVideoQualityPref {
+  try {
+    const native = typeof window !== 'undefined' ? (window as any).AchourNative : null;
+    if (isNativeApp() && native && typeof native.getGlobalVideoQuality === 'function') {
+      const rawNative = native.getGlobalVideoQuality();
+      if (rawNative) {
+        const parsed = normalizeGlobalQualityPref(JSON.parse(rawNative));
+        try { localStorage.setItem(GLOBAL_QUALITY_STORAGE_KEY, JSON.stringify(parsed)); } catch (e) {}
+        return parsed;
+      }
+    }
+  } catch (e) {}
+  try {
+    const rawLocal = typeof window !== 'undefined' ? localStorage.getItem(GLOBAL_QUALITY_STORAGE_KEY) : null;
+    if (rawLocal) return normalizeGlobalQualityPref(JSON.parse(rawLocal));
+  } catch (e) {}
+  return { ...DEFAULT_GLOBAL_QUALITY_PREF };
+}
+
+function writeGlobalQualityPref(pref: GlobalVideoQualityPref): void {
+  const safe = normalizeGlobalQualityPref(pref);
+  try {
+    localStorage.setItem(GLOBAL_QUALITY_STORAGE_KEY, JSON.stringify(safe));
+  } catch (e) {}
+}
+
+function matchBestQualityIndex(
+  qualities: Array<{ id: number; height: number; bitrate: number; name: string }>,
+  pref: GlobalVideoQualityPref
+): number {
+  if (pref.mode !== 'manual' || !qualities.length) return -1;
+  const targetH = pref.height;
+  const targetBr = pref.bitrate;
+
+  if (targetH > 0) {
+    // 1. Exact height match (prefer closest bitrate if multiple variants share height)
+    const exact = qualities.filter(q => q.height === targetH);
+    if (exact.length > 0) {
+      let best = exact[0];
+      let bestDiff = targetBr > 0 ? Math.abs(best.bitrate - targetBr) : 0;
+      for (let i = 1; i < exact.length; i++) {
+        const q = exact[i];
+        const diff = targetBr > 0 ? Math.abs(q.bitrate - targetBr) : 0;
+        if (targetBr > 0 ? diff < bestDiff : q.bitrate > best.bitrate) {
+          best = q;
+          bestDiff = diff;
+        }
+      }
+      return best.id;
+    }
+    // 2. Highest available below target height
+    const below = qualities.filter(q => q.height > 0 && q.height < targetH);
+    if (below.length > 0) {
+      below.sort((a, b) => b.height - a.height || b.bitrate - a.bitrate);
+      return below[0].id;
+    }
+    // 3. Lowest available above target height
+    const above = qualities.filter(q => q.height > targetH);
+    if (above.length > 0) {
+      above.sort((a, b) => a.height - b.height || a.bitrate - b.bitrate);
+      return above[0].id;
+    }
+  }
+
+  // 4. Fallback: closest bitrate
+  if (targetBr > 0) {
+    let best = qualities[0];
+    let bestDiff = Math.abs(best.bitrate - targetBr);
+    for (let i = 1; i < qualities.length; i++) {
+      const diff = Math.abs(qualities[i].bitrate - targetBr);
+      if (diff < bestDiff) {
+        best = qualities[i];
+        bestDiff = diff;
+      }
+    }
+    return best.id;
+  }
+
+  return -1;
+}
+
 export interface VodPlayerModalProps {
   item?: VodItem;
   media?: any;
@@ -586,6 +695,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
   
   const [hlsQualities, setHlsQualities] = useState<Array<{ id: number; height: number; bitrate: number; name: string }>>([]);
   const [selectedQuality, setSelectedQuality] = useState<number>(-1); // -1 is Auto
+  const globalQualityPrefRef = useRef<GlobalVideoQualityPref>(readGlobalQualityPref());
   const [realResolution, setRealResolution] = useState<string>('');
 
   // Subtitle States
@@ -1720,6 +1830,16 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
           name: lvl.height ? `${lvl.height}p` : `Level ${index + 1}`
         }));
         setHlsQualities(qualities);
+        const pref = globalQualityPrefRef.current;
+        if (pref.mode === 'manual' && qualities.length > 0) {
+          const matchedId = matchBestQualityIndex(qualities, pref);
+          if (matchedId >= 0) {
+            hls.currentLevel = matchedId;
+            setSelectedQuality(matchedId);
+          }
+        } else {
+          setSelectedQuality(-1);
+        }
         if (data.levels.length === 1 && data.levels[0].width > 0 && data.levels[0].height > 0 && video.videoWidth === 0) {
           setRealResolution(`${data.levels[0].width}x${data.levels[0].height}`);
         }
@@ -2787,9 +2907,29 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
   };
 
   const handleSelectQuality = (qualityId: number) => {
+    const picked = qualityId >= 0 ? hlsQualities.find(q => q.id === qualityId) : undefined;
+    const nextPref: GlobalVideoQualityPref = qualityId < 0
+      ? { ...DEFAULT_GLOBAL_QUALITY_PREF }
+      : {
+          mode: 'manual',
+          height: picked?.height || 0,
+          bitrate: picked?.bitrate || 0,
+          label: picked?.name || ''
+        };
+    globalQualityPrefRef.current = nextPref;
+    writeGlobalQualityPref(nextPref);
+
     const native = typeof window !== 'undefined' ? (window as any).AchourNative : null;
-    if (isNativeApp() && native && typeof native.setVideoQuality === 'function') {
-      try { native.setVideoQuality(qualityId); } catch (e) {}
+    if (isNativeApp() && native && (typeof native.setVideoQuality === 'function' || typeof native.setGlobalVideoQuality === 'function')) {
+      try {
+        if (qualityId < 0 && typeof native.setGlobalVideoQuality === 'function') {
+          native.setGlobalVideoQuality('auto', 0, 0, '');
+        } else if (typeof native.setVideoQuality === 'function') {
+          native.setVideoQuality(qualityId);
+        } else if (typeof native.setGlobalVideoQuality === 'function') {
+          native.setGlobalVideoQuality(nextPref.mode, nextPref.height, nextPref.bitrate, nextPref.label);
+        }
+      } catch (e) {}
       setSelectedQuality(qualityId);
       setActivePopup('none');
       return;
