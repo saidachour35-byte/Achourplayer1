@@ -1,5 +1,5 @@
 import React from 'react';
-import { Tv, Radio, Wifi, Subtitles as SubtitleIcon, Volume2 } from 'lucide-react';
+import { Tv, Radio, Wifi, Subtitles as SubtitleIcon, Volume2, Zap, Maximize2 } from 'lucide-react';
 import { LiveBarStyle } from '../types';
 import { RollingResolutionText } from './RollingResolutionText';
 
@@ -32,6 +32,10 @@ export interface LiveInfoBarRenderProps {
   isLiveCompact: boolean;
   isLiveFull: boolean;
   isRtl: boolean;
+  onOpenQuality?: (el?: HTMLElement | null) => void;
+  onOpenAspect?: (el?: HTMLElement | null) => void;
+  currentQualityLabel?: string;
+  currentAspectLabel?: string;
 }
 
 function buildRealAudioBadges(audioMeta?: LiveBarAudioMeta | null): string[] {
@@ -75,6 +79,10 @@ export const CustomLiveInfoBar: React.FC<LiveInfoBarRenderProps> = ({
   isLiveCompact,
   isLiveFull,
   isRtl,
+  onOpenQuality,
+  onOpenAspect,
+  currentQualityLabel,
+  currentAspectLabel,
 }) => {
   const realAudioBadges = buildRealAudioBadges(audioMeta);
   const progressWidthPct = currentProg ? Math.max(4, Math.min(100, currentProgPercent || 5)) : 0;
@@ -257,6 +265,40 @@ export const CustomLiveInfoBar: React.FC<LiveInfoBarRenderProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center justify-end gap-1.5 mt-0.5">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenQuality?.(e.currentTarget);
+                  }}
+                  data-tv-focusable="true"
+                  data-tv-live-item="quality"
+                  data-tv-live-btn="quality"
+                  data-tv-focus-inset="true"
+                  tabIndex={0}
+                  className="px-2 py-0.5 rounded-md border border-[rgba(var(--theme-rgb,212,175,55),0.55)] bg-[rgba(var(--theme-rgb,212,175,55),0.18)] hover:bg-[rgba(var(--theme-rgb,212,175,55),0.35)] text-[10px] sm:text-xs font-semibold tabular-nums text-white inline-flex items-center gap-1 transition-colors focus:outline-none shrink-0"
+                  title={isRtl ? 'جودة الصورة' : 'Quality'}
+                >
+                  <Zap className="w-3 h-3 text-[var(--theme-luminous,#f5e6a8)] shrink-0" />
+                  <span>{currentQualityLabel || (isRtl ? 'الجودة' : 'Quality')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenAspect?.(e.currentTarget);
+                  }}
+                  data-tv-focusable="true"
+                  data-tv-live-item="aspect"
+                  data-tv-live-btn="aspect"
+                  data-tv-focus-inset="true"
+                  tabIndex={0}
+                  className="px-2 py-0.5 rounded-md border border-white/20 bg-white/10 hover:bg-white/20 text-[10px] sm:text-xs font-semibold text-white inline-flex items-center gap-1 transition-colors focus:outline-none shrink-0"
+                  title={isRtl ? 'أبعاد الصورة' : 'Aspect Ratio'}
+                >
+                  <Maximize2 className="w-3 h-3 text-white shrink-0" />
+                  <span>{currentAspectLabel || (isRtl ? 'الأبعاد' : 'Aspect')}</span>
+                </button>
                 {confirmedResolution && (
                   <span className="px-2 py-0.5 rounded-md border border-[rgba(var(--theme-rgb,212,175,55),0.55)] bg-[rgba(var(--theme-rgb,212,175,55),0.18)] text-[10px] sm:text-xs font-semibold tabular-nums">
                     <RollingResolutionText value={confirmedResolution} />
@@ -411,6 +453,40 @@ export const CustomLiveInfoBar: React.FC<LiveInfoBarRenderProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center justify-center gap-1.5 mt-0 sm:mt-1.5">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenQuality?.(e.currentTarget);
+                }}
+                data-tv-focusable="true"
+                data-tv-live-item="quality"
+                data-tv-live-btn="quality"
+                data-tv-focus-inset="true"
+                tabIndex={0}
+                className="px-2 py-0.5 rounded-md border border-[rgba(var(--theme-rgb,212,175,55),0.55)] bg-[rgba(var(--theme-rgb,212,175,55),0.18)] hover:bg-[rgba(var(--theme-rgb,212,175,55),0.35)] text-[10px] sm:text-xs font-semibold text-white inline-flex items-center gap-1 transition-colors focus:outline-none shrink-0"
+                title={isRtl ? 'جودة الصورة' : 'Quality'}
+              >
+                <Zap className="w-3 h-3 text-[var(--theme-luminous,#f5e6a8)] shrink-0" />
+                <span>{currentQualityLabel || (isRtl ? 'الجودة' : 'Quality')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenAspect?.(e.currentTarget);
+                }}
+                data-tv-focusable="true"
+                data-tv-live-item="aspect"
+                data-tv-live-btn="aspect"
+                data-tv-focus-inset="true"
+                tabIndex={0}
+                className="px-2 py-0.5 rounded-md border border-white/20 bg-white/10 hover:bg-white/20 text-[10px] sm:text-xs font-semibold text-white inline-flex items-center gap-1 transition-colors focus:outline-none shrink-0"
+                title={isRtl ? 'أبعاد الصورة' : 'Aspect Ratio'}
+              >
+                <Maximize2 className="w-3 h-3 text-white shrink-0" />
+                <span>{currentAspectLabel || (isRtl ? 'الأبعاد' : 'Aspect')}</span>
+              </button>
               {confirmedResolution && (
                 <span className="px-2 py-0.5 rounded-md border border-[rgba(var(--theme-rgb,212,175,55),0.55)] bg-[rgba(var(--theme-rgb,212,175,55),0.18)] text-[10px] sm:text-xs font-semibold tabular-nums">
                   <RollingResolutionText value={confirmedResolution} />
@@ -568,18 +644,43 @@ export const CustomLiveInfoBar: React.FC<LiveInfoBarRenderProps> = ({
             <Radio className="w-4 h-4 text-[var(--theme-luminous,#f5e6a8)] shrink-0 hidden sm:block" />
           </div>
 
-          <div className="flex items-center justify-end sm:justify-between gap-1.5 pt-0 sm:pt-1.5 sm:border-t border-[rgba(var(--theme-rgb,212,175,55),0.2)]">
-            {realAudioBadges.length > 0 ? (
-              <span className="inline-flex items-center gap-1 text-[10px] sm:text-xs text-zinc-200 truncate">
-                <Volume2 className="w-3 h-3 text-[var(--theme-luminous,#f5e6a8)] shrink-0" />
-                <span className="truncate">{realAudioBadges.slice(0, 2).join(' · ')}</span>
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1 text-[10px] text-zinc-300">
-                <Wifi className="w-3 h-3 text-emerald-400" />
-                <span>{isRtl ? 'مباشر' : 'LIVE'}</span>
-              </span>
-            )}
+          <div className="flex flex-wrap items-center justify-end sm:justify-between gap-1.5 pt-0 sm:pt-1.5 sm:border-t border-[rgba(var(--theme-rgb,212,175,55),0.2)]">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenQuality?.(e.currentTarget);
+                }}
+                data-tv-focusable="true"
+                data-tv-live-item="quality"
+                data-tv-live-btn="quality"
+                data-tv-focus-inset="true"
+                tabIndex={0}
+                className="px-2 py-0.5 rounded bg-[rgba(var(--theme-rgb,212,175,55),0.18)] border border-[rgba(var(--theme-rgb,212,175,55),0.45)] hover:bg-[rgba(var(--theme-rgb,212,175,55),0.32)] text-[10px] sm:text-xs font-semibold text-white inline-flex items-center gap-1 transition-colors focus:outline-none shrink-0"
+                title={isRtl ? 'جودة الصورة' : 'Quality'}
+              >
+                <Zap className="w-3 h-3 text-[var(--theme-luminous,#f5e6a8)] shrink-0" />
+                <span>{currentQualityLabel || (isRtl ? 'الجودة' : 'Quality')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenAspect?.(e.currentTarget);
+                }}
+                data-tv-focusable="true"
+                data-tv-live-item="aspect"
+                data-tv-live-btn="aspect"
+                data-tv-focus-inset="true"
+                tabIndex={0}
+                className="px-2 py-0.5 rounded bg-white/10 border border-white/20 hover:bg-white/20 text-[10px] sm:text-xs font-semibold text-white inline-flex items-center gap-1 transition-colors focus:outline-none shrink-0"
+                title={isRtl ? 'أبعاد الصورة' : 'Aspect Ratio'}
+              >
+                <Maximize2 className="w-3 h-3 text-white shrink-0" />
+                <span>{currentAspectLabel || (isRtl ? 'الأبعاد' : 'Aspect')}</span>
+              </button>
+            </div>
             {confirmedResolution && (
               <span className="px-1.5 py-0.5 rounded bg-[rgba(var(--theme-rgb,212,175,55),0.18)] border border-[rgba(var(--theme-rgb,212,175,55),0.45)] text-[10px] sm:text-xs font-semibold tabular-nums shrink-0">
                 <RollingResolutionText value={confirmedResolution} />
@@ -699,26 +800,58 @@ export const CustomLiveInfoBar: React.FC<LiveInfoBarRenderProps> = ({
             </span>
           </div>
 
-          {(confirmedResolution || realAudioBadges.length > 0 || hasSubtitles) && (
-            <div className="flex items-center justify-center gap-1.5">
-              {confirmedResolution && (
-                <span className="px-2 py-0.5 rounded-full bg-[rgba(var(--theme-rgb,212,175,55),0.22)] border border-[rgba(var(--theme-rgb,212,175,55),0.55)] text-[10px] sm:text-xs font-semibold tabular-nums">
-                  <RollingResolutionText value={confirmedResolution} />
-                </span>
-              )}
-              {realAudioBadges.slice(0, 1).map((badge, idx) => (
-                <span
-                  key={idx}
-                  className="px-2 py-0.5 rounded-full border border-white/20 bg-white/10 text-[9px] sm:text-[10px] text-zinc-100 whitespace-nowrap"
-                >
-                  {badge}
-                </span>
-              ))}
-              {hasSubtitles && (
-                <SubtitleIcon className="w-3.5 h-3.5 text-[var(--theme-luminous,#f5e6a8)] shrink-0" />
-              )}
-            </div>
-          )}
+          <div className="flex flex-wrap items-center justify-center gap-1.5">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenQuality?.(e.currentTarget);
+              }}
+              data-tv-focusable="true"
+              data-tv-live-item="quality"
+              data-tv-live-btn="quality"
+              data-tv-focus-inset="true"
+              tabIndex={0}
+              className="px-2 py-0.5 rounded-full bg-[rgba(var(--theme-rgb,212,175,55),0.22)] border border-[rgba(var(--theme-rgb,212,175,55),0.55)] hover:bg-[rgba(var(--theme-rgb,212,175,55),0.38)] text-[10px] sm:text-xs font-semibold text-white inline-flex items-center gap-1 transition-colors focus:outline-none shrink-0"
+              title={isRtl ? 'جودة الصورة' : 'Quality'}
+            >
+              <Zap className="w-3 h-3 text-[var(--theme-luminous,#f5e6a8)] shrink-0" />
+              <span>{currentQualityLabel || (isRtl ? 'الجودة' : 'Quality')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenAspect?.(e.currentTarget);
+              }}
+              data-tv-focusable="true"
+              data-tv-live-item="aspect"
+              data-tv-live-btn="aspect"
+              data-tv-focus-inset="true"
+              tabIndex={0}
+              className="px-2 py-0.5 rounded-full border border-white/20 bg-white/10 hover:bg-white/20 text-[10px] sm:text-xs font-semibold text-white inline-flex items-center gap-1 transition-colors focus:outline-none shrink-0"
+              title={isRtl ? 'أبعاد الصورة' : 'Aspect Ratio'}
+            >
+              <Maximize2 className="w-3 h-3 text-white shrink-0" />
+              <span>{currentAspectLabel || (isRtl ? 'الأبعاد' : 'Aspect')}</span>
+            </button>
+            {confirmedResolution && (
+              <span className="px-2 py-0.5 rounded-full bg-[rgba(var(--theme-rgb,212,175,55),0.22)] border border-[rgba(var(--theme-rgb,212,175,55),0.55)] text-[10px] sm:text-xs font-semibold tabular-nums">
+                <RollingResolutionText value={confirmedResolution} />
+              </span>
+            )}
+            {realAudioBadges.slice(0, 1).map((badge, idx) => (
+              <span
+                key={idx}
+                className="px-2 py-0.5 rounded-full border border-white/20 bg-white/10 text-[9px] sm:text-[10px] text-zinc-100 whitespace-nowrap"
+              >
+                {badge}
+              </span>
+            ))}
+            {hasSubtitles && (
+              <SubtitleIcon className="w-3.5 h-3.5 text-[var(--theme-luminous,#f5e6a8)] shrink-0" />
+            )}
+          </div>
         </div>
       </div>
     );
@@ -845,6 +978,40 @@ export const CustomLiveInfoBar: React.FC<LiveInfoBarRenderProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center justify-end gap-1.5">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenQuality?.(e.currentTarget);
+              }}
+              data-tv-focusable="true"
+              data-tv-live-item="quality"
+              data-tv-live-btn="quality"
+              data-tv-focus-inset="true"
+              tabIndex={0}
+              className="px-2 py-0.5 rounded bg-[rgba(var(--theme-rgb,212,175,55),0.18)] border border-[rgba(var(--theme-rgb,212,175,55),0.5)] hover:bg-[rgba(var(--theme-rgb,212,175,55),0.35)] text-[10px] sm:text-xs font-semibold text-white inline-flex items-center gap-1 transition-colors focus:outline-none shrink-0"
+              title={isRtl ? 'جودة الصورة' : 'Quality'}
+            >
+              <Zap className="w-3 h-3 text-[var(--theme-luminous,#f5e6a8)] shrink-0" />
+              <span>{currentQualityLabel || (isRtl ? 'الجودة' : 'Quality')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenAspect?.(e.currentTarget);
+              }}
+              data-tv-focusable="true"
+              data-tv-live-item="aspect"
+              data-tv-live-btn="aspect"
+              data-tv-focus-inset="true"
+              tabIndex={0}
+              className="px-2 py-0.5 rounded border border-white/20 bg-white/10 hover:bg-white/20 text-[10px] sm:text-xs font-semibold text-white inline-flex items-center gap-1 transition-colors focus:outline-none shrink-0"
+              title={isRtl ? 'أبعاد الصورة' : 'Aspect Ratio'}
+            >
+              <Maximize2 className="w-3 h-3 text-white shrink-0" />
+              <span>{currentAspectLabel || (isRtl ? 'الأبعاد' : 'Aspect')}</span>
+            </button>
             {confirmedResolution && (
               <span className="px-2 py-0.5 rounded bg-[rgba(var(--theme-rgb,212,175,55),0.18)] border border-[rgba(var(--theme-rgb,212,175,55),0.5)] text-[10px] sm:text-xs font-semibold tabular-nums">
                 <RollingResolutionText value={confirmedResolution} />

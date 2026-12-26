@@ -6097,6 +6097,7 @@ public class AchourNativePlayerView extends FrameLayout {
                 break;
             case "fill":
             case "full":
+            case "fullscreen":
                 playerView.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FILL);
                 if (contentFrame != null) contentFrame.setAspectRatio(0.0f);
                 break;

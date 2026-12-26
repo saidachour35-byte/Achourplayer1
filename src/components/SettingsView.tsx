@@ -9,7 +9,6 @@ import {
   Upload, RefreshCw, Maximize2,
   ArrowUpDown, Type, AppWindow, Target, Frame, Layers, Sliders, SunMoon, AlertTriangle, Activity
 } from 'lucide-react';
-import DiagnosticView from './DiagnosticView';
 import {
   EXTERNAL_PLAYER_PROFILES,
   isFireTVDevice,
@@ -109,8 +108,7 @@ type SettingsSubView =
   | 'vod-scale'
   | 'live-bar-size'
   | 'live-bar-style'
-  | 'seek-step'
-  | 'diagnostics';
+  | 'seek-step';
 
 export const DEFAULT_PLAYERS = Array.from(new Set([
   'Achour Player (مدمج - Native)',
@@ -1080,13 +1078,7 @@ export default function SettingsView({ onBack, settings, onUpdateSettings, userI
         { icon: Tv, label: t('auto_open_last_channel'), action: () => navigateToSubView('last-channel') },
         { icon: Trash2, label: t('clear_movie_history'), action: () => setConfirmClearType('movie') },
         { icon: Trash2, label: t('clear_series_history'), action: () => setConfirmClearType('series') },
-        { icon: Trash2, label: t('clear_channel_history'), action: () => setConfirmClearType('live') },
-        {
-          icon: Activity,
-          label: isRtl ? 'تشخيص التطبيق' : 'Diagnostic',
-          subLabel: isRtl ? 'القنوات و Splash' : 'Channels & Splash',
-          action: () => navigateToSubView('diagnostics')
-        },
+        { icon: Trash2, label: t('clear_channel_history'), action: () => setConfirmClearType('live') }
       ]
     },
     {
@@ -1195,19 +1187,6 @@ export default function SettingsView({ onBack, settings, onUpdateSettings, userI
     }
   ];
 
-  // SUBVIEW: DIAGNOSTICS
-  if (subView === 'diagnostics') {
-    return (
-      <SubViewContainer
-        title={isRtl ? 'تشخيص التطبيق (Diagnostic)' : 'App Diagnostic'}
-        onBack={() => setSubView('main')}
-        isRtl={isRtl}
-        backLabel={t('back')}
-      >
-        <DiagnosticView isRtl={isRtl} />
-      </SubViewContainer>
-    );
-  }
 
   // SUBVIEW: LANGUAGE
   if (subView === 'language') {
@@ -2278,9 +2257,9 @@ export default function SettingsView({ onBack, settings, onUpdateSettings, userI
           {/* Top Category Management Strip + Hidden Individual Channels */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
             {[
-              { view: 'categories-series' as const, icon: Clapperboard, title: t('hide_series_categories') },
-              { view: 'categories-movie' as const, icon: Film, title: t('hide_movie_categories') },
               { view: 'categories-live' as const, icon: EyeOff, title: t('hide_live_categories') },
+              { view: 'categories-movie' as const, icon: Film, title: t('hide_movie_categories') },
+              { view: 'categories-series' as const, icon: Clapperboard, title: t('hide_series_categories') },
               { view: 'hidden-channels' as const, icon: Tv, title: t('hidden_channels'), badge: hiddenChannels.length },
             ].map((catCard) => {
               const Icon = catCard.icon;

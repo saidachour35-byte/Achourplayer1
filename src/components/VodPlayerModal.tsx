@@ -185,8 +185,39 @@ export interface VodPlayerModalProps {
   onPlaybackFailed?: (media: any) => void;
 }
 
-type AspectRatioMode = 'fit' | 'fill' | 'zoom' | '16:9' | '4:3';
+type AspectRatioMode = 'original' | 'fit' | 'fill' | 'zoom' | '16:9' | '4:3' | 'fullscreen';
 type ActivePopup = 'none' | 'audio' | 'subtitles' | 'quality' | 'aspect' | 'speed' | 'sleep' | 'episodes' | 'subtitle-settings';
+
+const CHANNEL_ASPECT_STORAGE_KEY = 'achour_channel_aspect_v1';
+
+const getChannelPersistenceKey = (vod: any): string => {
+  if (!vod) return '';
+  return String(vod.stream_id || vod.id || vod.url || vod.name || vod.title || '').trim();
+};
+
+const getSavedChannelAspect = (channelKey: string): AspectRatioMode => {
+  if (!channelKey || typeof window === 'undefined') return 'fit';
+  try {
+    const raw = localStorage.getItem(CHANNEL_ASPECT_STORAGE_KEY);
+    if (!raw) return 'fit';
+    const parsed = JSON.parse(raw);
+    const val = parsed[channelKey];
+    if (val && ['original', 'fit', 'fill', 'zoom', '16:9', '4:3', 'fullscreen'].includes(val)) {
+      return val as AspectRatioMode;
+    }
+  } catch (e) {}
+  return 'fit';
+};
+
+const saveChannelAspect = (channelKey: string, mode: AspectRatioMode): void => {
+  if (!channelKey || typeof window === 'undefined') return;
+  try {
+    const raw = localStorage.getItem(CHANNEL_ASPECT_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    parsed[channelKey] = mode;
+    localStorage.setItem(CHANNEL_ASPECT_STORAGE_KEY, JSON.stringify(parsed));
+  } catch (e) {}
+};
 
 export interface AudioTrackOption {
   id: number;
@@ -778,6 +809,38 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
   useEffect(() => {
     setFailedLogoUrl('');
   }, [activeVodIdStr, liveBarLogoUrl, vodBarPosterUrl]);
+
+  // Per-channel aspect ratio restoration
+  useEffect(() => {
+    if (!isLive) return;
+    const chKey = getChannelPersistenceKey(activeVodRef.current || activeVod);
+    if (chKey) {
+      const savedAspect = getSavedChannelAspect(chKey);
+      setAspectRatio(savedAspect);
+      if (isNativeApp()) {
+        const native = typeof window !== 'undefined' ? (window as any).AchourNative : null;
+        if (native && typeof native.setResizeMode === 'function') {
+          try { native.setResizeMode(savedAspect); } catch (e) {}
+        }
+      }
+    }
+  }, [activeVodIdStr, isLive]);
+
+  const handleSelectAspectRatio = useCallback((modeId: AspectRatioMode) => {
+    setAspectRatio(modeId);
+    if (isLive) {
+      const chKey = getChannelPersistenceKey(activeVodRef.current || activeVod);
+      if (chKey) {
+        saveChannelAspect(chKey, modeId);
+      }
+    }
+    if (isNativeApp()) {
+      const native = typeof window !== 'undefined' ? (window as any).AchourNative : null;
+      if (native && typeof native.setResizeMode === 'function') {
+        try { native.setResizeMode(modeId); } catch (e) {}
+      }
+    }
+  }, [isLive, activeVod]);
 
   useEffect(() => {
     if (typeof document === 'undefined' || isNativeActive) return;
@@ -2647,14 +2710,14 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
       const container = containerRef.current;
       if (!container) return;
       const liveItems = Array.from(
-        container.querySelectorAll<HTMLElement>('[data-tv-live-item]')
+        container.querySelectorAll<HTMLElement>('[data-tv-live-item], [data-tv-live-btn]')
       ).filter(el => el.offsetWidth > 0 && el.offsetHeight > 0);
       if (liveItems.length === 0) return;
       const cur = getCurrentTVFocus();
       if (!preferred && cur && liveItems.includes(cur)) return;
       const preferredEl = preferred
-        ? container.querySelector<HTMLElement>(`[data-tv-live-item="${preferred}"]`)
-        : container.querySelector<HTMLElement>('[data-tv-live-item="fav"]');
+        ? container.querySelector<HTMLElement>(`[data-tv-live-item="${preferred}"], [data-tv-live-btn="${preferred}"]`)
+        : (container.querySelector<HTMLElement>('[data-tv-live-item="fav"]') || liveItems[0]);
       setTVFocus((preferredEl && liveItems.includes(preferredEl) ? preferredEl : liveItems[0]) || null, { scroll: false });
     });
   }, [isPreview, isLive]);
@@ -2932,6 +2995,9 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
       } catch (e) {}
       setSelectedQuality(qualityId);
       setActivePopup('none');
+      if (lastFocusedElementRef.current && document.body.contains(lastFocusedElementRef.current)) {
+        setTVFocus(lastFocusedElementRef.current);
+      }
       return;
     }
     if (hlsRef.current) {
@@ -2939,6 +3005,9 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
       setSelectedQuality(qualityId);
     }
     setActivePopup('none');
+    if (lastFocusedElementRef.current && document.body.contains(lastFocusedElementRef.current)) {
+      setTVFocus(lastFocusedElementRef.current);
+    }
   };
 
   const handleSelectSubtitle = (subId: number) => {
@@ -3368,7 +3437,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
       // LIVE TV REMOTE NAVIGATION
       if (isLive) {
         const liveItems = Array.from(
-          containerRef.current?.querySelectorAll<HTMLElement>('[data-tv-live-item]') || []
+          containerRef.current?.querySelectorAll<HTMLElement>('[data-tv-live-item], [data-tv-live-btn]') || []
         ).filter(el => !el.hasAttribute('disabled') && el.getAttribute('aria-hidden') !== 'true');
 
         const currentItem =
@@ -3594,9 +3663,14 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
 
     requestAnimationFrame(() => {
       const popup = containerRef.current?.querySelector('.vod-popup-container, .vod-drawer-container');
-      const firstBtn = popup?.querySelector<HTMLElement>('button, [tabindex="0"]');
-      if (firstBtn) setTVFocus(firstBtn, { scroll: false });
+      const activeOption = popup?.querySelector<HTMLElement>('.achour-glossy-surface') || popup?.querySelector<HTMLElement>('button, [tabindex="0"]');
+      if (activeOption) setTVFocus(activeOption, { scroll: false });
     });
+    setTimeout(() => {
+      const popup = containerRef.current?.querySelector('.vod-popup-container, .vod-drawer-container');
+      const activeOption = popup?.querySelector<HTMLElement>('.achour-glossy-surface') || popup?.querySelector<HTMLElement>('button, [tabindex="0"]');
+      if (activeOption) setTVFocus(activeOption, { scroll: false });
+    }, 40);
   };
 
   const formatTime = (seconds: number): string => {
@@ -3615,14 +3689,18 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
 
   const getAspectRatioClass = () => {
     switch (aspectRatio) {
+      case 'original':
+        return 'object-none w-auto h-auto max-w-full max-h-full m-auto';
       case 'fill':
         return 'object-cover w-full h-full';
       case 'zoom':
-        return 'object-none scale-125 w-full h-full';
+        return 'object-cover scale-125 w-full h-full';
       case '16:9':
         return 'object-contain aspect-video w-full h-full';
       case '4:3':
         return 'object-contain aspect-[4/3] w-full h-full';
+      case 'fullscreen':
+        return 'object-fill w-full h-full';
       case 'fit':
       default:
         return 'object-contain w-full h-full';
@@ -4008,6 +4086,28 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
                       isLiveCompact={isLiveCompact}
                       isLiveFull={isLiveFull}
                       isRtl={isRtl}
+                      onOpenQuality={(el) => openPopup('quality', el)}
+                      onOpenAspect={(el) => openPopup('aspect', el)}
+                      currentQualityLabel={
+                        selectedQuality === -1
+                          ? (isRtl ? 'تلقائي' : 'Auto')
+                          : (hlsQualities.find(q => q.id === selectedQuality)?.name || (isRtl ? 'الجودة' : 'Quality'))
+                      }
+                      currentAspectLabel={
+                        aspectRatio === 'original'
+                          ? (isRtl ? 'أصلي' : 'Original')
+                          : aspectRatio === 'fill'
+                          ? (isRtl ? 'ملء' : 'Fill')
+                          : aspectRatio === 'zoom'
+                          ? (isRtl ? 'تكبير' : 'Zoom')
+                          : aspectRatio === '16:9'
+                          ? '16:9'
+                          : aspectRatio === '4:3'
+                          ? '4:3'
+                          : aspectRatio === 'fullscreen'
+                          ? (isRtl ? 'كامل' : 'Full')
+                          : (isRtl ? 'تناسب' : 'Fit')
+                      }
                     />
                   ) : (
                   /* Single Centered Lightly-Dimmed Translucent Live Bar */
@@ -4122,29 +4222,61 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
                       );
                     })()}
 
-                    {/* 8. Manual Quality Selector (shown ONLY when >1 playable variant exists) */}
-                    {hlsQualities.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          openPopup('quality', e.currentTarget);
-                        }}
-                        data-tv-focusable="true"
-                        data-tv-live-btn="quality"
-                        data-tv-focus-inset="true"
-                        tabIndex={0}
-                        className="h-8 px-2.5 rounded-full bg-white/10 hover:bg-white/20 border border-white/15 text-white text-[11px] font-medium flex items-center gap-1 transition-colors focus:outline-none shrink-0 whitespace-nowrap"
-                        title={t('quality')}
-                      >
-                        <Zap className="w-3.5 h-3.5 text-gold shrink-0" />
-                        <span className="font-sans tabular-nums">
-                          {selectedQuality === -1
-                            ? (isRtl ? 'تلقائي' : 'Auto')
-                            : (hlsQualities.find(q => q.id === selectedQuality)?.name || (isRtl ? 'الجودة' : 'Quality'))}
-                        </span>
-                      </button>
-                    )}
+                    {/* 8. Manual Quality Selector */}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openPopup('quality', e.currentTarget);
+                      }}
+                      data-tv-focusable="true"
+                      data-tv-live-item="quality"
+                      data-tv-live-btn="quality"
+                      data-tv-focus-inset="true"
+                      tabIndex={0}
+                      className="h-8 px-2.5 rounded-full bg-white/10 hover:bg-white/20 border border-white/15 text-white text-[11px] font-medium flex items-center gap-1 transition-colors focus:outline-none shrink-0 whitespace-nowrap"
+                      title={isRtl ? 'جودة الصورة' : 'Quality'}
+                    >
+                      <Zap className="w-3.5 h-3.5 text-gold shrink-0" />
+                      <span className="font-sans tabular-nums">
+                        {selectedQuality === -1
+                          ? (isRtl ? 'تلقائي' : 'Auto')
+                          : (hlsQualities.find(q => q.id === selectedQuality)?.name || (isRtl ? 'الجودة' : 'Quality'))}
+                      </span>
+                    </button>
+
+                    {/* 9. Aspect Ratio Selector */}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openPopup('aspect', e.currentTarget);
+                      }}
+                      data-tv-focusable="true"
+                      data-tv-live-item="aspect"
+                      data-tv-live-btn="aspect"
+                      data-tv-focus-inset="true"
+                      tabIndex={0}
+                      className="h-8 px-2.5 rounded-full bg-white/10 hover:bg-white/20 border border-white/15 text-white text-[11px] font-medium flex items-center gap-1 transition-colors focus:outline-none shrink-0 whitespace-nowrap"
+                      title={isRtl ? 'أبعاد الصورة' : 'Aspect Ratio'}
+                    >
+                      <Maximize2 className="w-3.5 h-3.5 text-white shrink-0" />
+                      <span className="font-sans tabular-nums">
+                        {aspectRatio === 'original'
+                          ? (isRtl ? 'أصلي' : 'Original')
+                          : aspectRatio === 'fill'
+                          ? (isRtl ? 'ملء' : 'Fill')
+                          : aspectRatio === 'zoom'
+                          ? (isRtl ? 'تكبير' : 'Zoom')
+                          : aspectRatio === '16:9'
+                          ? '16:9'
+                          : aspectRatio === '4:3'
+                          ? '4:3'
+                          : aspectRatio === 'fullscreen'
+                          ? (isRtl ? 'كامل' : 'Full')
+                          : (isRtl ? 'تناسب' : 'Fit')}
+                      </span>
+                    </button>
                   </div>
                   )}
                 </div>
@@ -4680,7 +4812,12 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
                     <span className="achour-glossy-title">{t('quality')}</span>
                   </h4>
                   <button
-                    onClick={() => setActivePopup('none')}
+                    onClick={() => {
+                      setActivePopup('none');
+                      if (lastFocusedElementRef.current && document.body.contains(lastFocusedElementRef.current)) {
+                        setTVFocus(lastFocusedElementRef.current);
+                      }
+                    }}
                     data-tv-focus-inset="true"
                     tabIndex={0}
                     className="p-1.5 rounded-lg text-gray-400 hover:text-white hover:bg-white/10"
@@ -4736,7 +4873,12 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
                     <span className="achour-glossy-title">{t('aspect_ratio')}</span>
                   </h4>
                   <button
-                    onClick={() => setActivePopup('none')}
+                    onClick={() => {
+                      setActivePopup('none');
+                      if (lastFocusedElementRef.current && document.body.contains(lastFocusedElementRef.current)) {
+                        setTVFocus(lastFocusedElementRef.current);
+                      }
+                    }}
                     data-tv-focus-inset="true"
                     tabIndex={0}
                     className="p-1.5 rounded-lg text-gray-400 hover:text-white hover:bg-white/10"
@@ -4747,21 +4889,22 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 overflow-y-auto no-scrollbar">
                   {[
-                    { id: 'fit', label: isRtl ? 'تناسب تلقائي (Fit)' : 'Auto Fit' },
-                    { id: 'fill', label: isRtl ? 'تعبئة الشاشة (Fill)' : 'Full Fill' },
-                    { id: 'zoom', label: isRtl ? 'تكبير (Zoom)' : 'Zoom' },
+                    { id: 'original', label: isRtl ? 'الأبعاد الأصلية (Original)' : 'Original (الأبعاد الأصلية)' },
+                    { id: 'fit', label: isRtl ? 'إظهار الصورة كاملة (Fit)' : 'Auto Fit (إظهار الصورة كاملة)' },
+                    { id: 'fill', label: isRtl ? 'ملء مساحة المشغل (Fill)' : 'Fill (ملء مساحة المشغل)' },
+                    { id: 'zoom', label: isRtl ? 'تكبير الصورة (Zoom)' : 'Zoom (تكبير الصورة)' },
                     { id: '16:9', label: '16:9' },
-                    { id: '4:3', label: '4:3' }
+                    { id: '4:3', label: '4:3' },
+                    { id: 'fullscreen', label: isRtl ? 'ملء الشاشة (Full Screen)' : 'Full Screen (ملء الشاشة)' },
                   ].map((mode) => (
                     <button
                       key={mode.id}
                       onClick={() => {
-                        setAspectRatio(mode.id as AspectRatioMode);
-                        const native = typeof window !== 'undefined' ? (window as any).AchourNative : null;
-                        if (isNativeApp() && native && typeof native.setResizeMode === 'function') {
-                          try { native.setResizeMode(mode.id); } catch (e) {}
-                        }
+                        handleSelectAspectRatio(mode.id as AspectRatioMode);
                         setActivePopup('none');
+                        if (lastFocusedElementRef.current && document.body.contains(lastFocusedElementRef.current)) {
+                          setTVFocus(lastFocusedElementRef.current);
+                        }
                       }}
                       data-tv-focus-inset="true"
                       tabIndex={0}
