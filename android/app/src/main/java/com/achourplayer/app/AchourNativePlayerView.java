@@ -105,6 +105,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -167,6 +169,12 @@ public class AchourNativePlayerView extends FrameLayout {
     private DefaultBandwidthMeter sharedBandwidthMeter;
     private static volatile OkHttpClient sharedOkHttpClient;
     private static volatile OkHttpClient multiSlotOkHttpClient;
+    private static final ExecutorService publicM3uProbeExecutor =
+            Executors.newFixedThreadPool(2, runnable -> {
+                Thread thread = new Thread(runnable, "AchourPublicM3uProbe");
+                thread.setDaemon(true);
+                return thread;
+            });
     private static final int MAX_REMEMBERED_ALT_URLS = 64;
     private static final Map<String, String> rememberedAlternateUrlByOriginal =
             new LinkedHashMap<String, String>(MAX_REMEMBERED_ALT_URLS, 0.75f, true) {
@@ -386,6 +394,8 @@ public class AchourNativePlayerView extends FrameLayout {
             if (currentIsPublicM3u
                     && !triedContainerSwitch
                     && (AchourStreamUtils.KIND_HLS.equals(probedKind)
+                    || AchourStreamUtils.KIND_DASH.equals(probedKind)
+                    || AchourStreamUtils.KIND_SS.equals(probedKind)
                     || AchourStreamUtils.KIND_PROGRESSIVE.equals(probedKind))
                     && !probedKind.equals(activeStreamKind)) {
                 triedContainerSwitch = true;
@@ -451,6 +461,8 @@ public class AchourNativePlayerView extends FrameLayout {
 
             if (!triedContainerSwitch
                     && (AchourStreamUtils.KIND_HLS.equals(probedKind)
+                    || AchourStreamUtils.KIND_DASH.equals(probedKind)
+                    || AchourStreamUtils.KIND_SS.equals(probedKind)
                     || AchourStreamUtils.KIND_PROGRESSIVE.equals(probedKind))
                     && !probedKind.equals(activeStreamKind)) {
                 triedContainerSwitch = true;
@@ -1751,6 +1763,8 @@ public class AchourNativePlayerView extends FrameLayout {
                 return;
             }
             if (!AchourStreamUtils.KIND_HLS.equals(probedKind)
+                    && !AchourStreamUtils.KIND_DASH.equals(probedKind)
+                    && !AchourStreamUtils.KIND_SS.equals(probedKind)
                     && !AchourStreamUtils.KIND_PROGRESSIVE.equals(probedKind)) {
                 return;
             }
@@ -2604,6 +2618,8 @@ public class AchourNativePlayerView extends FrameLayout {
                 // 1. Dynamic HLS <-> Progressive TS recovery (handles redirects, Content-Type mismatches, #EXTM3U inside .ts or extensionless URLs)
                 String probedKind = streamProbeTracker.lastDetectedKind;
                 boolean probeDisagrees = (AchourStreamUtils.KIND_HLS.equals(probedKind)
+                        || AchourStreamUtils.KIND_DASH.equals(probedKind)
+                        || AchourStreamUtils.KIND_SS.equals(probedKind)
                         || AchourStreamUtils.KIND_PROGRESSIVE.equals(probedKind))
                         && !probedKind.equals(activeStreamKind);
 
@@ -3470,12 +3486,7 @@ public class AchourNativePlayerView extends FrameLayout {
             return;
         }
 
-        MediaItem.Builder item =
-                new MediaItem.Builder()
-                        .setMediaId("gen_" + playbackGeneration)
-                        .setUri(trimmedUrl);
-
-        String urlDetectedKind = AchourStreamUtils.detectStreamTypeFromUrl(trimmedUrl);
+        final String urlDetectedKind = AchourStreamUtils.detectStreamTypeFromUrl(trimmedUrl);
         if (isPublicM3u && !isFallbackAttempt
                 && AchourStreamUtils.KIND_AUTO.equals(forcedStreamKind)
                 && AchourStreamUtils.KIND_AMBIGUOUS.equals(urlDetectedKind)) {
@@ -3484,6 +3495,230 @@ public class AchourNativePlayerView extends FrameLayout {
                 forcedStreamKind = rememberedKind;
             }
         }
+
+        boolean shouldPreProbePublicKind = !isMultiSlot
+                && isLiveStream
+                && isPublicM3u
+                && !isFallbackAttempt
+                && AchourStreamUtils.KIND_AUTO.equals(forcedStreamKind)
+                && AchourStreamUtils.KIND_AMBIGUOUS.equals(urlDetectedKind)
+                && (trimmedUrl.startsWith("http://") || trimmedUrl.startsWith("https://"));
+
+        if (shouldPreProbePublicKind) {
+            final int probeGeneration = playbackGeneration;
+            final String probeTitle = title;
+            final JSONObject probeParsedOptions = parsedOptions;
+            final boolean probeAutoPlay = autoPlay;
+            final float probeInitialVolume = initialVolume;
+            final long probeStartPositionMs = startPositionMs;
+            final Map<String, String> probeRawHeaders = new HashMap<>(rawHeaders);
+            final boolean probeHasExplicitConnectionHeader = hasExplicitConnectionHeader;
+
+            final AchourStreamUtils.NormalizedHeaders probeNormalizedHeaders =
+                    AchourStreamUtils.normalizeHeaders(probeRawHeaders, "VLC/3.0.18 LibVLC/3.0.18");
+
+            // Keep watchdog active while pre-flight probe resolves the real stream MIME type before ExoPlayer picks MediaSource.
+            if (autoPlay) {
+                watchdogTargetGeneration = probeGeneration;
+                long watchdogDelayMs = startupRecoveryCount == 0
+                        ? LIVE_STARTUP_STAGE1_MS
+                        : LIVE_STARTUP_STAGE2_MS;
+                mainHandler.postDelayed(liveStartupWatchdog, watchdogDelayMs);
+            }
+
+            recordLiveDiag(
+                    "PUBLIC_M3U_PREPROBE_START",
+                    "gen=" + probeGeneration + " url=" + AchourStreamUtils.redactUrlForLog(trimmedUrl)
+            );
+
+            publicM3uProbeExecutor.execute(() -> {
+                final String detectedKind = executePublicM3uPreProbe(
+                        probeGeneration,
+                        trimmedUrl,
+                        probeNormalizedHeaders
+                );
+                mainHandler.post(() -> {
+                    if (probeGeneration != playbackGeneration
+                            || isMultiSlot
+                            || !currentIsPublicM3u
+                            || !currentIsLive
+                            || pausedByUser
+                            || player == null) {
+                        return;
+                    }
+                    if (!AchourStreamUtils.KIND_AMBIGUOUS.equals(detectedKind)) {
+                        forcedStreamKind = detectedKind;
+                        recordDiag(
+                                "PUBLIC_M3U_PREPROBE_HIT",
+                                "gen=" + probeGeneration + " kind=" + detectedKind,
+                                true
+                        );
+                    } else {
+                        recordDiag(
+                                "PUBLIC_M3U_PREPROBE_FALLBACK",
+                                "gen=" + probeGeneration + " kind=progressive",
+                                true
+                        );
+                    }
+                    prepareResolvedPlayback(
+                            trimmedUrl,
+                            urlDetectedKind,
+                            probeTitle,
+                            probeParsedOptions,
+                            true,
+                            true,
+                            probeAutoPlay,
+                            probeInitialVolume,
+                            probeStartPositionMs,
+                            probeRawHeaders,
+                            probeHasExplicitConnectionHeader,
+                            false,
+                            previousWasReady,
+                            hadPreviousError,
+                            isPublicM3uSwitch
+                    );
+                });
+            });
+            return;
+        }
+
+        prepareResolvedPlayback(
+                trimmedUrl,
+                urlDetectedKind,
+                title,
+                parsedOptions,
+                isLiveStream,
+                isPublicM3u,
+                autoPlay,
+                initialVolume,
+                startPositionMs,
+                rawHeaders,
+                hasExplicitConnectionHeader,
+                isFallbackAttempt,
+                previousWasReady,
+                hadPreviousError,
+                isPublicM3uSwitch
+        );
+    }
+
+    private String executePublicM3uPreProbe(
+            int expectedGen,
+            String targetUrl,
+            AchourStreamUtils.NormalizedHeaders normalizedHeaders
+    ) {
+        if (expectedGen <= 0 || expectedGen != playbackGeneration) {
+            return AchourStreamUtils.KIND_AMBIGUOUS;
+        }
+        OkHttpClient probeClient = getSharedOkHttpClient()
+                .newBuilder()
+                .connectTimeout(3500, TimeUnit.MILLISECONDS)
+                .readTimeout(3500, TimeUnit.MILLISECONDS)
+                .build();
+
+        okhttp3.Request.Builder reqBuilder = new okhttp3.Request.Builder()
+                .url(targetUrl)
+                .header("User-Agent", normalizedHeaders.userAgent);
+        for (Map.Entry<String, String> entry : normalizedHeaders.propertiesWithoutUserAgent.entrySet()) {
+            String key = entry.getKey();
+            String val = entry.getValue();
+            if (key == null || val == null || "connection".equalsIgnoreCase(key.trim())) {
+                continue;
+            }
+            reqBuilder.header(key, val);
+        }
+        reqBuilder.header("Connection", "keep-alive");
+        reqBuilder.tag(Integer.class, expectedGen);
+
+        okhttp3.Call call = probeClient.newCall(reqBuilder.build());
+        final TrackedCall trackedCall = new TrackedCall(expectedGen, call);
+        synchronized (activeHttpCalls) {
+            if (expectedGen != playbackGeneration) {
+                try {
+                    call.cancel();
+                } catch (Exception ignored) {
+                }
+                return AchourStreamUtils.KIND_AMBIGUOUS;
+            }
+            activeHttpCalls.add(trackedCall);
+        }
+
+        try (okhttp3.Response response = call.execute()) {
+            if (expectedGen != playbackGeneration) {
+                return AchourStreamUtils.KIND_AMBIGUOUS;
+            }
+
+            String finalUrl = response.request().url().toString();
+            String contentType = response.header("Content-Type", "");
+            String safeContentType = contentType != null ? contentType : "";
+
+            String headerKind = AchourStreamUtils.detectStreamTypeFromHttp(finalUrl, safeContentType, "");
+            if (!AchourStreamUtils.KIND_AMBIGUOUS.equals(headerKind)) {
+                return headerKind;
+            }
+
+            String lowerFinal = finalUrl.toLowerCase(Locale.ROOT);
+            String lowerCt = safeContentType.toLowerCase(Locale.ROOT);
+            boolean alreadyKnownBinaryMedia = AchourStreamUtils.isMediaSegmentUrl(finalUrl)
+                    || lowerFinal.endsWith(".mkv")
+                    || lowerCt.contains("video/mp4")
+                    || lowerCt.contains("video/x-matroska")
+                    || lowerCt.contains("audio/");
+
+            if (response.isSuccessful() && !alreadyKnownBinaryMedia) {
+                String prefix = "";
+                try {
+                    okhttp3.ResponseBody peeked = response.peekBody(256);
+                    byte[] bytes = peeked.bytes();
+                    if (bytes.length > 0) {
+                        StringBuilder sb = new StringBuilder(bytes.length);
+                        for (byte b : bytes) {
+                            sb.append((char) (b & 0xFF));
+                        }
+                        prefix = sb.toString();
+                    }
+                } catch (Exception ignored) {
+                }
+                if (expectedGen != playbackGeneration) {
+                    return AchourStreamUtils.KIND_AMBIGUOUS;
+                }
+                return AchourStreamUtils.detectStreamTypeFromHttp(finalUrl, safeContentType, prefix);
+            }
+        } catch (Exception ignored) {
+        } finally {
+            synchronized (activeHttpCalls) {
+                activeHttpCalls.remove(trackedCall);
+            }
+        }
+        return AchourStreamUtils.KIND_AMBIGUOUS;
+    }
+
+    private void prepareResolvedPlayback(
+            String trimmedUrl,
+            String urlDetectedKind,
+            String title,
+            @Nullable JSONObject parsedOptions,
+            boolean isLiveStream,
+            boolean isPublicM3u,
+            boolean autoPlay,
+            float initialVolume,
+            long startPositionMs,
+            Map<String, String> rawHeaders,
+            boolean hasExplicitConnectionHeader,
+            boolean isFallbackAttempt,
+            boolean previousWasReady,
+            boolean hadPreviousError,
+            boolean isPublicM3uSwitch
+    ) {
+        if (player == null) {
+            declareTerminalPlaybackFailure("PLAYER_UNAVAILABLE");
+            return;
+        }
+
+        MediaItem.Builder item =
+                new MediaItem.Builder()
+                        .setMediaId("gen_" + playbackGeneration)
+                        .setUri(trimmedUrl);
+
         String resolvedKind;
         if (!AchourStreamUtils.KIND_AUTO.equals(forcedStreamKind)) {
             resolvedKind = forcedStreamKind;
@@ -3637,10 +3872,15 @@ public class AchourNativePlayerView extends FrameLayout {
             if (isMultiSlot) {
                 startMultiSlotWatchdog();
             } else if (autoPlay) {
+                mainHandler.removeCallbacks(liveStartupWatchdog);
                 watchdogTargetGeneration = playbackGeneration;
-                long watchdogDelayMs = startupRecoveryCount == 0
+                long baseWatchdogMs = startupRecoveryCount == 0
                         ? LIVE_STARTUP_STAGE1_MS
                         : LIVE_STARTUP_STAGE2_MS;
+                long spentMs = startupAttemptStartedAtMs > 0L
+                        ? Math.max(0L, System.currentTimeMillis() - startupAttemptStartedAtMs)
+                        : 0L;
+                long watchdogDelayMs = Math.max(2500L, baseWatchdogMs - spentMs);
                 mainHandler.postDelayed(liveStartupWatchdog, watchdogDelayMs);
             }
         }
@@ -3658,17 +3898,18 @@ public class AchourNativePlayerView extends FrameLayout {
                         ? effectiveStartMs
                         : C.TIME_UNSET;
 
-        boolean useLiveCompatSource = isLiveStream && !isMultiSlot && compatTsMode;
+        // Public M3U progressive streams use standard DefaultExtractorsFactory (no LiveTsSync audio gate) on Attempt 1.
+        boolean useLiveCompatMediaFactory = isLiveStream && !isMultiSlot && (compatTsMode || isPublicM3u);
 
         HlsMediaSource.Factory activeHlsFactory =
-                (isLiveStream && useLiveCompatSource && liveCompatHlsFactory != null)
+                (isLiveStream && compatTsMode && liveCompatHlsFactory != null)
                         ? liveCompatHlsFactory
                         : ((isLiveStream && liveHlsFactory != null)
                         ? liveHlsFactory
                         : persistentHlsFactory);
 
         DefaultMediaSourceFactory activeMediaFactory =
-                (isLiveStream && useLiveCompatSource && liveCompatMediaSourceFactory != null)
+                (isLiveStream && useLiveCompatMediaFactory && liveCompatMediaSourceFactory != null)
                         ? liveCompatMediaSourceFactory
                         : ((isLiveStream && liveMediaSourceFactory != null)
                         ? liveMediaSourceFactory
