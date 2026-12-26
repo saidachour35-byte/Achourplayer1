@@ -129,8 +129,8 @@ export default function SplashScreen({
       progressCircleRef.current.style.strokeDashoffset = '0';
     }
 
-    // Fire TV: instant direct handoff to already-rendered Home UI without opacity fade or black flash
-    if (isFireTV) {
+    // Fire TV & TV: instant direct handoff without black flash or transition flicker
+    if (isFireTV || isLowEnd) {
       setTimeLeft(0);
       onCompleteRef.current();
       return;
@@ -142,7 +142,7 @@ export default function SplashScreen({
         onCompleteRef.current();
       }
     }, EXIT_FADE_MS);
-  }, [isFireTV, stopAllAudio]);
+  }, [isFireTV, isLowEnd, stopAllAudio]);
 
   const particles = useMemo(() => {
     const count = isLowEnd ? 8 : 14;
@@ -214,17 +214,11 @@ export default function SplashScreen({
     };
 
     const getElapsedMs = () => {
-      if (!isFireTV) {
+      if (!isFireTV && !isLowEnd) {
         return Math.max(0, performance.now() - startPerfMs, Date.now() - startWallMs);
       }
-      if (!clockStarted) return 0;
-      const nowPerf = performance.now();
-      const rawDelta = Math.max(0, nowPerf - lastSamplePerfMs);
-      lastSamplePerfMs = nowPerf;
-      // Clamp heavy initial Dashboard mount stalls on Fire TV so countdown never jumps from 10 to 8
-      const clampedDelta = rawDelta > 280 ? 120 : rawDelta;
-      virtualElapsedMs = Math.min(SPLASH_DURATION_MS, virtualElapsedMs + clampedDelta);
-      return virtualElapsedMs;
+      const nowWall = Date.now();
+      return Math.max(0, nowWall - startWallMs);
     };
 
     const ensureAudioContext = (): AudioContext | null => {
@@ -450,29 +444,13 @@ export default function SplashScreen({
       }
     }, isFireTV ? SPLASH_DURATION_MS + 4000 : SPLASH_DURATION_MS + 350);
 
-    if (isFireTV) {
-      // On Fire TV: paint logo & 10 cleanly first, anchor clock after initial paint, and mount Home behind splash once settled
-      firstPaintTimer = setTimeout(() => {
-        if (!clockStarted && isAliveRef.current && !isFinishingRef.current) {
-          clockStarted = true;
-          lastSamplePerfMs = performance.now();
-        }
-        notifyFirstPaintedOnce();
-      }, 600);
-
-      rafId = requestAnimationFrame(() => {
-        if (!isAliveRef.current || isFinishingRef.current) return;
-        rafInnerId = requestAnimationFrame(() => {
-          if (!isAliveRef.current || isFinishingRef.current) return;
-          clockStarted = true;
-          lastSamplePerfMs = performance.now();
-          startSynchronizedAudioAfterPaint();
-          fireTvStageTimer = setTimeout(() => {
-            notifyFirstPaintedOnce();
-          }, 350);
-          rafId = requestAnimationFrame(updateFrame);
-        });
-      });
+    if (isFireTV || isLowEnd) {
+      // Fire TV & Android TV: immediate start without delay or black frame flash
+      clockStarted = true;
+      lastSamplePerfMs = performance.now();
+      notifyFirstPaintedOnce();
+      startSynchronizedAudioAfterPaint();
+      rafId = requestAnimationFrame(updateFrame);
     } else {
       firstPaintTimer = setTimeout(() => {
         notifyFirstPaintedOnce();
