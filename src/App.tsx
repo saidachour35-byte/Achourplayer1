@@ -19,6 +19,7 @@ import { Monitor, Smartphone } from 'lucide-react';
 import { isTVDevice, getPublicId } from './utils/platform';
 import { isFireTVDevice } from './utils/players';
 import TvPreviewModal from './components/TvPreviewModal';
+import { recordStartupDiag } from './utils/diagnosticService';
 
 const DEFAULT_SETTINGS: AppSettings = {
   language: 'en',
@@ -112,9 +113,20 @@ export default function App() {
       document.documentElement.classList.add('achour-tv-ui');
     }
 
+    recordStartupDiag(
+      'react_app',
+      'REACT_APP_MOUNT',
+      `isTv=${isTVDevice()} isFireTv=${isFireTVDevice()} native=${isNativeCapacitorApp()}`
+    );
+
     try {
-      StatusBar.hide().catch(() => {});
-    } catch (e) {}
+      recordStartupDiag('capacitor', 'CAPACITOR_STATUSBAR_HIDE', 'Calling StatusBar.hide()');
+      StatusBar.hide().catch((err) => {
+        recordStartupDiag('capacitor', 'CAPACITOR_STATUSBAR_HIDE_ERROR', '', String(err?.message || err));
+      });
+    } catch (e: any) {
+      recordStartupDiag('capacitor', 'CAPACITOR_STATUSBAR_HIDE_ERROR', '', String(e?.message || e));
+    }
 
     setIsRestricted(false);
     return () => {
@@ -275,7 +287,9 @@ export default function App() {
   useEffect(() => {
     const isFireTV = isFireTVDevice();
     if (!showSplash) {
+      recordStartupDiag('react_app', 'REACT_HOME_VISIBLE', `isFireTv=${isFireTV} splashFirstPainted=${splashFirstPainted}`);
       try {
+        recordStartupDiag('react_app', 'REACT_CLEAR_LAUNCH_BG_CALL', 'reason=showSplash_false');
         (window as any).AchourNative?.clearLaunchBackground?.();
       } catch {}
       return;
@@ -284,6 +298,7 @@ export default function App() {
       setSplashFirstPainted(true);
     }, isFireTV ? 900 : 350);
     const splashTimer = setTimeout(() => {
+      recordStartupDiag('react_app', 'REACT_SPLASH_HARD_TIMEOUT', `isFireTv=${isFireTV}`);
       setShowSplash(false);
       setSplashIsPreview(false);
     }, isFireTV ? 14500 : 11500);
@@ -296,6 +311,7 @@ export default function App() {
   useEffect(() => {
     if (splashFirstPainted && isFireTVDevice()) {
       try {
+        recordStartupDiag('react_app', 'REACT_CLEAR_LAUNCH_BG_CALL', 'reason=splashFirstPainted_firetv');
         (window as any).AchourNative?.clearLaunchBackground?.();
       } catch {}
     }
@@ -357,6 +373,7 @@ export default function App() {
     let capStateListener: Promise<any> | null = null;
     try {
       capStateListener = CapacitorApp.addListener('appStateChange', ({ isActive }: any) => {
+        recordStartupDiag('capacitor', 'CAPACITOR_APP_STATE', `isActive=${Boolean(isActive)}`);
         if (isActive) {
           recoverUiFromForeground();
         } else {

@@ -10,5 +10,8 @@ import '@fontsource/noto-sans-arabic/600.css';
 import '@fontsource/noto-sans-arabic/700.css';
 import App from './App.tsx';
 import './index.css';
+import { initBootDiagnostics, recordStartupDiag } from './utils/diagnosticService';
 
+initBootDiagnostics();
 createRoot(document.getElementById('root')!).render(<App />);
+recordStartupDiag('html_pre_splash', 'HTML_PRE_SPLASH_HIDDEN', 'React root mounted and replaced static pre-splash');

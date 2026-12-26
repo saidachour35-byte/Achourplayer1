@@ -7,8 +7,9 @@ import {
   MonitorPlay, Clock, Check, X, Eye, Search, Trash2,
   Tv, Film, Clapperboard, Palette, Sparkles, Image,
   Upload, RefreshCw, Maximize2,
-  ArrowUpDown, Type, AppWindow, Target, Frame, Layers, Sliders, SunMoon, AlertTriangle
+  ArrowUpDown, Type, AppWindow, Target, Frame, Layers, Sliders, SunMoon, AlertTriangle, Activity
 } from 'lucide-react';
+import DiagnosticView from './DiagnosticView';
 import {
   EXTERNAL_PLAYER_PROFILES,
   isFireTVDevice,
@@ -108,7 +109,8 @@ type SettingsSubView =
   | 'vod-scale'
   | 'live-bar-size'
   | 'live-bar-style'
-  | 'seek-step';
+  | 'seek-step'
+  | 'diagnostics';
 
 export const DEFAULT_PLAYERS = Array.from(new Set([
   'Achour Player (مدمج - Native)',
@@ -1079,6 +1081,12 @@ export default function SettingsView({ onBack, settings, onUpdateSettings, userI
         { icon: Trash2, label: t('clear_movie_history'), action: () => setConfirmClearType('movie') },
         { icon: Trash2, label: t('clear_series_history'), action: () => setConfirmClearType('series') },
         { icon: Trash2, label: t('clear_channel_history'), action: () => setConfirmClearType('live') },
+        {
+          icon: Activity,
+          label: isRtl ? 'تشخيص التطبيق' : 'Diagnostic',
+          subLabel: isRtl ? 'القنوات و Splash' : 'Channels & Splash',
+          action: () => navigateToSubView('diagnostics')
+        },
       ]
     },
     {
@@ -1186,6 +1194,20 @@ export default function SettingsView({ onBack, settings, onUpdateSettings, userI
       ]
     }
   ];
+
+  // SUBVIEW: DIAGNOSTICS
+  if (subView === 'diagnostics') {
+    return (
+      <SubViewContainer
+        title={isRtl ? 'تشخيص التطبيق (Diagnostic)' : 'App Diagnostic'}
+        onBack={() => setSubView('main')}
+        isRtl={isRtl}
+        backLabel={t('back')}
+      >
+        <DiagnosticView isRtl={isRtl} />
+      </SubViewContainer>
+    );
+  }
 
   // SUBVIEW: LANGUAGE
   if (subView === 'language') {

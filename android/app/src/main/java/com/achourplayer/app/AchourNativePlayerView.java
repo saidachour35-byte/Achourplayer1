@@ -322,6 +322,27 @@ public class AchourNativePlayerView extends FrameLayout {
             }
             liveDiagEvents.addLast(entry);
         }
+        if (currentIsLive && !isMultiSlot && playbackGeneration > 0) {
+            try {
+                AchourDiagnosticStore diag = AchourDiagnosticStore.peekInstance();
+                if (diag != null && shouldForwardDiagEvent(eventType)) {
+                    diag.recordChannelLifecycleEvent(playbackGeneration, "media3", eventType, detail);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private static boolean shouldForwardDiagEvent(String eventType) {
+        if (eventType == null) return false;
+        return !"SURFACE_INIT".equals(eventType)
+                && !"SURFACE_CREATED".equals(eventType)
+                && !"SURFACE_CHANGED".equals(eventType)
+                && !"SURFACE_DESTROYED".equals(eventType)
+                && !"SURFACE_SIZE".equals(eventType)
+                && !"DROPPED_FRAMES".equals(eventType)
+                && !"AUDIO_UNDERRUN".equals(eventType)
+                && !"DIAG_TICK".equals(eventType);
     }
 
     private void recordLiveDiag(String eventType, String detail) {
@@ -673,6 +694,21 @@ public class AchourNativePlayerView extends FrameLayout {
     }
 
     private void declareTerminalPlaybackFailure(String reason) {
+        if (currentIsLive && !isMultiSlot && playbackGeneration > 0) {
+            try {
+                AchourDiagnosticStore diag = AchourDiagnosticStore.peekInstance();
+                if (diag != null) {
+                    diag.markAttemptError(
+                            playbackGeneration,
+                            cachedLastErrorCodeName != null && !cachedLastErrorCodeName.isEmpty() ? cachedLastErrorCodeName : (reason != null ? reason : "UNKNOWN"),
+                            cachedLastErrorMessage != null && !cachedLastErrorMessage.isEmpty() ? cachedLastErrorMessage : (reason != null ? reason : ""),
+                            cachedLastErrorCauseChain != null ? cachedLastErrorCauseChain : "",
+                            true
+                    );
+                }
+            } catch (Exception ignored) {
+            }
+        }
         recordDiag("TERMINAL_FAILURE", reason != null ? reason : "UNKNOWN", true);
         mainHandler.removeCallbacks(retryRunnable);
         mainHandler.removeCallbacks(liveStartupWatchdog);
@@ -1598,12 +1634,16 @@ public class AchourNativePlayerView extends FrameLayout {
 
     private void cancelStaleHttpCallsBefore(int currentGeneration) {
         List<okhttp3.Call> toCancel = new ArrayList<>();
+        int lastCanceledGen = -1;
         synchronized (activeHttpCalls) {
             Iterator<TrackedCall> it = activeHttpCalls.iterator();
             while (it.hasNext()) {
                 TrackedCall tc = it.next();
                 if (tc.generation < currentGeneration) {
                     toCancel.add(tc.call);
+                    if (tc.generation > lastCanceledGen) {
+                        lastCanceledGen = tc.generation;
+                    }
                     it.remove();
                 } else if (tc.call.isCanceled()) {
                     it.remove();
@@ -1613,6 +1653,15 @@ public class AchourNativePlayerView extends FrameLayout {
         for (okhttp3.Call c : toCancel) {
             try {
                 c.cancel();
+            } catch (Exception ignored) {
+            }
+        }
+        if (!toCancel.isEmpty() && lastCanceledGen > 0 && !isMultiSlot && currentIsLive) {
+            try {
+                AchourDiagnosticStore diag = AchourDiagnosticStore.peekInstance();
+                if (diag != null) {
+                    diag.markAttemptCanceled(lastCanceledGen, "canceled_calls=" + toCancel.size());
+                }
             } catch (Exception ignored) {
             }
         }
@@ -1753,6 +1802,28 @@ public class AchourNativePlayerView extends FrameLayout {
         trackedBaseOkHttpClient = baseClient.newBuilder()
                 .addInterceptor(streamProbeTracker)
                 .build();
+
+        streamProbeTracker.setOnHttpResponseListener((evGen, reqUrl, finalUrl, statusCode, contentType, protocol, connectionHeader, redirectCount, redirectChain, detectedKind) -> {
+            if (isMultiSlot || !currentIsLive || evGen <= 0) {
+                return;
+            }
+            try {
+                AchourDiagnosticStore diag = AchourDiagnosticStore.getInstance(getContext().getApplicationContext());
+                diag.recordHttpResponse(
+                        evGen,
+                        reqUrl,
+                        finalUrl,
+                        statusCode,
+                        contentType,
+                        protocol,
+                        connectionHeader,
+                        redirectCount,
+                        redirectChain,
+                        detectedKind
+                );
+            } catch (Exception ignored) {
+            }
+        });
 
         streamProbeTracker.setOnKindProbedListener((probedGen, probedKind, probedUrl, probedCt) -> {
             if (isMultiSlot || !currentIsPublicM3u || !currentIsLive) {
@@ -2601,6 +2672,15 @@ public class AchourNativePlayerView extends FrameLayout {
                                 + " cause=" + diag.causeChain,
                         true
                 );
+                if (currentIsLive && !isMultiSlot && playbackGeneration > 0) {
+                    try {
+                        AchourDiagnosticStore store = AchourDiagnosticStore.peekInstance();
+                        if (store != null) {
+                            store.markAttemptError(playbackGeneration, diag.errorCodeName, diag.errorMessage, diag.causeChain, false);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
 
                 if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
                     if (retryCount < MAX_RETRIES) {
@@ -2772,7 +2852,24 @@ public class AchourNativePlayerView extends FrameLayout {
                     cachedPlaybackState = stateToName(playbackState);
                 }
 
-                if (playbackState == Player.STATE_READY) {
+                if (playbackState == Player.STATE_BUFFERING && currentIsLive && !isMultiSlot && playbackGeneration > 0) {
+                    try {
+                        AchourDiagnosticStore store = AchourDiagnosticStore.peekInstance();
+                        if (store != null) {
+                            store.recordChannelLifecycleEvent(playbackGeneration, "media3", "STATE_BUFFERING", "mode=" + activeStreamKind);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                } else if (playbackState == Player.STATE_READY) {
+                    if (currentIsLive && !isMultiSlot && playbackGeneration > 0) {
+                        try {
+                            AchourDiagnosticStore store = AchourDiagnosticStore.peekInstance();
+                            if (store != null) {
+                                store.markAttemptReady(playbackGeneration, activeStreamKind);
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
                     hasReachedReadyForCurrentMedia = true;
                     isStartupRecovering = false;
                     deferredErrorRetryDone = false;
@@ -3735,15 +3832,9 @@ public class AchourNativePlayerView extends FrameLayout {
         boolean isHlsStream = AchourStreamUtils.KIND_HLS.equals(resolvedKind);
 
         if (!hasExplicitConnectionHeader) {
-            boolean isAmbiguousPublicM3u = isPublicM3u
-                    && AchourStreamUtils.KIND_AUTO.equals(forcedStreamKind)
-                    && AchourStreamUtils.KIND_AMBIGUOUS.equals(urlDetectedKind);
-
-            // Do not force Connection: close before stream type is known on Public M3U.
-            rawHeaders.put(
-                    "Connection",
-                    (isLiveStream && !isHlsStream && !isAmbiguousPublicM3u) ? "close" : "keep-alive"
-            );
+            // Live progressive MPEG-TS streams (including progressive public M3U) hold open chunked HTTP sockets;
+            // closing prevents stale/single-connection sockets from stalling consecutive zaps while HLS keeps keep-alive.
+            rawHeaders.put("Connection", (isLiveStream && !isHlsStream) ? "close" : "keep-alive");
         }
 
         AchourStreamUtils.NormalizedHeaders normalizedHeaders =
@@ -3964,8 +4055,43 @@ public class AchourNativePlayerView extends FrameLayout {
 
             float effectiveVolume = (isMultiSlot && isFallbackAttempt) ? currentVolume : initialVolume;
             currentVolume = effectiveVolume;
+            if (isLiveStream && !isMultiSlot) {
+                try {
+                    String remKind = isPublicM3u && AchourStreamUtils.KIND_AMBIGUOUS.equals(urlDetectedKind)
+                            ? getRememberedPublicKind(trimmedUrl)
+                            : null;
+                    AchourDiagnosticStore.getInstance(getContext().getApplicationContext()).startChannelAttempt(
+                            playbackGeneration,
+                            currentRequestId,
+                            title,
+                            originalRequestedUrl != null && !originalRequestedUrl.isEmpty() ? originalRequestedUrl : trimmedUrl,
+                            isPublicM3u,
+                            true,
+                            isFallbackAttempt,
+                            urlDetectedKind,
+                            remKind != null ? remKind : "",
+                            resolvedKind,
+                            compatTsMode
+                    );
+                } catch (Exception ignored) {
+                }
+            }
             player.setVolume(effectiveVolume);
             player.setPlayWhenReady(autoPlay);
+            if (isLiveStream && !isMultiSlot) {
+                try {
+                    AchourDiagnosticStore store = AchourDiagnosticStore.peekInstance();
+                    if (store != null) {
+                        store.recordChannelLifecycleEvent(
+                                playbackGeneration,
+                                "media3",
+                                "PREPARE_CALLED",
+                                "mode=" + resolvedKind + " reqConn=" + rawHeaders.get("Connection")
+                        );
+                    }
+                } catch (Exception ignored) {
+                }
+            }
             player.prepare();
         } catch (Exception prepareEx) {
             cachedLastErrorCodeName = "PREPARE_EXCEPTION";

@@ -22,6 +22,34 @@
     <meta name="twitter:image" content="./firetv-icon-1280x720.png" />
     <link rel="preload" as="image" href="./app_icon.png" />
     <link rel="preload" as="image" href="./logo-splash.jpg" />
+    <script>
+      (function () {
+        var trace = (window.__ACHOUR_BOOT_TRACE__ = window.__ACHOUR_BOOT_TRACE__ || []);
+        var push = function (source, stage, detail, error) {
+          try {
+            if (trace.length > 40) return;
+            trace.push({
+              source: source,
+              stage: stage,
+              detail: detail || '',
+              error: error || '',
+              wallMs: Date.now(),
+              perfMs: typeof performance !== 'undefined' && performance.now ? Math.round(performance.now()) : 0
+            });
+          } catch (_e) {}
+        };
+        push('html_pre_splash', 'HTML_HEAD_START', 'Document head parsing started', '');
+        window.addEventListener('error', function (ev) {
+          var msg = (ev && (ev.message || (ev.error && ev.error.message))) || 'unknown_error';
+          push('html_pre_splash', 'BOOT_WINDOW_ERROR', '', String(msg).slice(0, 240));
+        });
+        window.addEventListener('unhandledrejection', function (ev) {
+          var reason = ev && ev.reason;
+          var msg = reason && reason.message ? reason.message : String(reason || 'unhandled_rejection');
+          push('html_pre_splash', 'BOOT_UNHANDLED_REJECTION', '', String(msg).slice(0, 240));
+        });
+      })();
+    </script>
     <style>
       html:not(.native-player-active),
       html:not(.native-player-active) body,
@@ -209,6 +237,21 @@
         </div>
       </div>
     </div>
+    <script>
+      (function () {
+        try {
+          var trace = (window.__ACHOUR_BOOT_TRACE__ = window.__ACHOUR_BOOT_TRACE__ || []);
+          trace.push({
+            source: 'html_pre_splash',
+            stage: 'HTML_PRE_SPLASH_SHOWN',
+            detail: 'Static pre-splash HTML rendered (logo + title + 10 SEC)',
+            error: '',
+            wallMs: Date.now(),
+            perfMs: typeof performance !== 'undefined' && performance.now ? Math.round(performance.now()) : 0
+          });
+        } catch (_e) {}
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

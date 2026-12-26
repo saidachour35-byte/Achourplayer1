@@ -23,8 +23,25 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
-        getWindow().setBackgroundDrawableResource(R.drawable.launch_screen);
+        try {
+            AchourDiagnosticStore diag = AchourDiagnosticStore.getInstance(getApplicationContext());
+            diag.startNewAppLaunchSession(savedInstanceState != null ? "recreated=true" : "cold_or_fresh=true");
+            getWindow().setBackgroundDrawableResource(R.drawable.launch_screen);
+            diag.recordSplashEvent("android_native", "NATIVE_WINDOW_BG_LAUNCH_SCREEN", "drawable=launch_screen", "", System.currentTimeMillis(), false);
+        } catch (Exception e) {
+            try {
+                AchourDiagnosticStore.getInstance(getApplicationContext())
+                        .recordSplashEvent("android_native", "NATIVE_ON_CREATE_BG_ERROR", "", e.getClass().getSimpleName() + ": " + e.getMessage(), System.currentTimeMillis(), true);
+            } catch (Exception ignored) {
+            }
+            getWindow().setBackgroundDrawableResource(R.drawable.launch_screen);
+        }
         super.onCreate(savedInstanceState);
+        try {
+            AchourDiagnosticStore.getInstance(getApplicationContext())
+                    .recordSplashEvent("capacitor", "NATIVE_SUPER_ON_CREATE_DONE", "BridgeActivity initialized", "", System.currentTimeMillis(), false);
+        } catch (Exception ignored) {
+        }
 
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         enableImmersiveMode();
@@ -66,6 +83,11 @@ public class MainActivity extends BridgeActivity {
                 this.bridge.addWebViewListener(new WebViewListener() {
                     @Override
                     public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                        try {
+                            AchourDiagnosticStore.getInstance(getApplicationContext())
+                                    .recordSplashEvent("android_native", "NATIVE_RENDER_PROCESS_GONE", "didCrash=" + (detail != null && detail.didCrash()), "", System.currentTimeMillis(), true);
+                        } catch (Exception ignored) {
+                        }
                         if (nativeBridge != null) {
                             nativeBridge.onHostStop();
                         }
@@ -80,8 +102,18 @@ public class MainActivity extends BridgeActivity {
                         return true;
                     }
                 });
+                try {
+                    AchourDiagnosticStore.getInstance(getApplicationContext())
+                            .recordSplashEvent("android_native", "NATIVE_WEBVIEW_BRIDGE_READY", "isTv=" + isTvLaunch, "", System.currentTimeMillis(), false);
+                } catch (Exception ignored) {
+                }
             }
         } catch (Exception e) {
+            try {
+                AchourDiagnosticStore.getInstance(getApplicationContext())
+                        .recordSplashEvent("android_native", "NATIVE_ON_CREATE_EXCEPTION", "", e.getClass().getSimpleName() + ": " + e.getMessage(), System.currentTimeMillis(), true);
+            } catch (Exception ignored) {
+            }
             e.printStackTrace();
         }
     }
@@ -89,6 +121,11 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        try {
+            AchourDiagnosticStore.getInstance(getApplicationContext())
+                    .recordSplashEvent("android_native", "NATIVE_ON_NEW_INTENT", "", "", System.currentTimeMillis(), false);
+        } catch (Exception ignored) {
+        }
         if (intent != null) {
             setIntent(intent);
         }
@@ -126,6 +163,11 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onPause() {
+        try {
+            AchourDiagnosticStore.getInstance(getApplicationContext())
+                    .recordSplashEvent("android_native", "NATIVE_ON_PAUSE", "", "", System.currentTimeMillis(), true);
+        } catch (Exception ignored) {
+        }
         if (nativeBridge != null) {
             nativeBridge.onHostPause();
         }
@@ -134,6 +176,11 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onStop() {
+        try {
+            AchourDiagnosticStore.getInstance(getApplicationContext())
+                    .recordSplashEvent("android_native", "NATIVE_ON_STOP", "", "", System.currentTimeMillis(), true);
+        } catch (Exception ignored) {
+        }
         if (nativeBridge != null) {
             nativeBridge.onHostStop();
         }
@@ -144,6 +191,11 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         enableImmersiveMode();
+        try {
+            AchourDiagnosticStore.getInstance(getApplicationContext())
+                    .recordSplashEvent("android_native", "NATIVE_ON_RESUME", "", "", System.currentTimeMillis(), false);
+        } catch (Exception ignored) {
+        }
         if (nativeBridge != null) {
             nativeBridge.onHostResume();
         }
@@ -151,6 +203,11 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onDestroy() {
+        try {
+            AchourDiagnosticStore.getInstance(getApplicationContext())
+                    .recordSplashEvent("android_native", "NATIVE_ON_DESTROY", "", "", System.currentTimeMillis(), true);
+        } catch (Exception ignored) {
+        }
         if (nativeBridge != null) {
             nativeBridge.onHostDestroy();
         }

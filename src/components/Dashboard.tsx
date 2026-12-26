@@ -10,6 +10,7 @@ import {
 import PlaylistManager from './PlaylistManager';
 import LivePlayer from './LivePlayer';
 import SettingsView from './SettingsView';
+import { recordStartupDiag } from '../utils/diagnosticService';
 import AddPlaylistModal from './AddPlaylistModal';
 import { AppSettings, Channel, Playlist } from '../types';
 import { useI18n, formatExtractionProgressMessage } from '../utils/i18n';
@@ -330,6 +331,7 @@ export default function Dashboard({ userId, settings, onUpdateSettings, onTrigge
   useEffect(() => {
     if (homeRenderedReportedRef.current) return;
     homeRenderedReportedRef.current = true;
+    recordStartupDiag('react_dashboard', 'REACT_DASHBOARD_MOUNT', `startupSplashComplete=${Boolean(startupSplashComplete)}`);
     onHomeRendered?.();
   }, [onHomeRendered]);
 

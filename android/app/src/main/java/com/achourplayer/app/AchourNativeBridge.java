@@ -140,6 +140,11 @@ public class AchourNativeBridge {
         mainHandler.post(() -> {
             if (isExitingApp || activity.isFinishing() || activity.isDestroyed()) return;
             try {
+                AchourDiagnosticStore.getInstance(activity.getApplicationContext())
+                        .recordSplashEvent("android_native", "NATIVE_CLEAR_LAUNCH_BG", "transparencyConfigured=" + transparencyConfigured, "", System.currentTimeMillis(), false);
+            } catch (Exception ignored) {
+            }
+            try {
                 int bg = Color.parseColor("#020205");
                 activity.getWindow().setBackgroundDrawable(new ColorDrawable(bg));
                 if (!transparencyConfigured && webView != null) {
@@ -152,6 +157,49 @@ public class AchourNativeBridge {
             } catch (Exception ignored) {
             }
         });
+    }
+
+    @JavascriptInterface
+    public void recordDiagnosticSplashEvent(
+            String source,
+            String stage,
+            String detail,
+            String errorMsg,
+            double wallTimeMs
+    ) {
+        try {
+            long ts = wallTimeMs > 0 ? (long) wallTimeMs : System.currentTimeMillis();
+            boolean sync = errorMsg != null && !errorMsg.isEmpty();
+            AchourDiagnosticStore.getInstance(activity.getApplicationContext())
+                    .recordSplashEvent(source, stage, detail, errorMsg, ts, sync);
+        } catch (Exception ignored) {
+        }
+    }
+
+    @JavascriptInterface
+    public String getNativeDiagnosticsJson() {
+        try {
+            return AchourDiagnosticStore.getInstance(activity.getApplicationContext()).exportSnapshotJson();
+        } catch (Exception e) {
+            return "{}";
+        }
+    }
+
+    @JavascriptInterface
+    public void clearNativeDiagnostics(String scope) {
+        try {
+            AchourDiagnosticStore.getInstance(activity.getApplicationContext()).clear(scope);
+        } catch (Exception ignored) {
+        }
+    }
+
+    @JavascriptInterface
+    public String exportDiagnosticsFile(String filename, String content) {
+        try {
+            return AchourDiagnosticStore.getInstance(activity.getApplicationContext()).exportTextFile(filename, content);
+        } catch (Exception e) {
+            return "{\"ok\":false,\"error\":\"" + AchourDiagnosticStore.sanitizeText(e.getMessage()) + "\"}";
+        }
     }
 
     private void dispatchJsEventOnUiThread(final String eventName, final String detailJson) {

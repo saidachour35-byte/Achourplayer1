@@ -375,6 +375,21 @@ public final class AchourStreamUtils {
             void onKindProbed(int generation, String detectedKind, String finalUrl, String contentType);
         }
 
+        public interface OnHttpResponseListener {
+            void onHttpResponse(
+                    int generation,
+                    String requestUrl,
+                    String finalUrl,
+                    int statusCode,
+                    String contentType,
+                    String protocol,
+                    String connectionHeader,
+                    int redirectCount,
+                    java.util.List<String> redirectChain,
+                    String detectedKind
+            );
+        }
+
         private final Object stateLock = new Object();
         public volatile int activeGeneration = 0;
         public volatile boolean allowBodyPeek = false;
@@ -385,9 +400,14 @@ public final class AchourStreamUtils {
         public volatile String lastContentType = "";
         public volatile String lastDetectedKind = KIND_AMBIGUOUS;
         private volatile OnKindProbedListener onKindProbedListener = null;
+        private volatile OnHttpResponseListener onHttpResponseListener = null;
 
         public void setOnKindProbedListener(OnKindProbedListener listener) {
             this.onKindProbedListener = listener;
+        }
+
+        public void setOnHttpResponseListener(OnHttpResponseListener listener) {
+            this.onHttpResponseListener = listener;
         }
 
         public void reset() {
@@ -443,6 +463,39 @@ public final class AchourStreamUtils {
                     }
                     shouldInspectKind = KIND_AMBIGUOUS.equals(lastDetectedKind);
                     canPeekBody = allowBodyPeek && shouldInspectKind;
+                }
+
+                OnHttpResponseListener httpListener = this.onHttpResponseListener;
+                if (httpListener != null) {
+                    try {
+                        java.util.List<String> hops = new java.util.ArrayList<>();
+                        int redirectCount = 0;
+                        Response prior = response.priorResponse();
+                        while (prior != null && redirectCount < 8) {
+                            redirectCount++;
+                            String hopUrl = prior.request().url().toString();
+                            String loc = prior.header("Location", "");
+                            hops.add(prior.code() + " " + hopUrl + (loc != null && !loc.isEmpty() ? " -> " + loc : ""));
+                            prior = prior.priorResponse();
+                        }
+                        java.util.Collections.reverse(hops);
+                        String proto = response.protocol() != null ? response.protocol().toString() : "";
+                        String respConn = response.header("Connection", "");
+                        int evGen = reqGen != null ? reqGen : activeGeneration;
+                        httpListener.onHttpResponse(
+                                evGen,
+                                request.url().toString(),
+                                finalUrl,
+                                code,
+                                safeContentType,
+                                proto,
+                                respConn != null ? respConn : "",
+                                redirectCount,
+                                hops,
+                                lastDetectedKind
+                        );
+                    } catch (Exception ignored) {
+                    }
                 }
 
                 if (!shouldInspectKind) {

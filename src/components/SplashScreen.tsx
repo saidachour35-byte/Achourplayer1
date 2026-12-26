@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BackPriority, isTVOrLowEndDevice, pushBackHandler } from '../utils/tvNavigation';
 import { isFireTVDevice } from '../utils/players';
+import { recordStartupDiag } from '../utils/diagnosticService';
 
 interface SplashScreenProps {
   onComplete: () => void;
@@ -121,6 +122,7 @@ export default function SplashScreen({
   const triggerExitToHome = useCallback(() => {
     if (isFinishingRef.current || !isAliveRef.current) return;
     isFinishingRef.current = true;
+    recordStartupDiag('react_splash', 'REACT_SPLASH_EXIT_START', `isPreview=${isPreview} isFireTv=${isFireTV}`);
     stopAllAudio();
 
     if (progressCircleRef.current) {
@@ -202,9 +204,12 @@ export default function SplashScreen({
     let lastSecondShown = 10;
     let unlockListenerAttached = false;
 
+    recordStartupDiag('react_splash', 'REACT_SPLASH_MOUNT', `isPreview=${isPreview} isFireTv=${isFireTV} style=${activeStyle}`);
+
     const notifyFirstPaintedOnce = () => {
       if (firstPaintedDispatched || !isAliveRef.current || isFinishingRef.current) return;
       firstPaintedDispatched = true;
+      recordStartupDiag('react_splash', 'REACT_SPLASH_FIRST_PAINT', `isPreview=${isPreview} isFireTv=${isFireTV}`);
       onFirstPaintedRef.current?.();
     };
 
@@ -497,6 +502,7 @@ export default function SplashScreen({
       document.removeEventListener('visibilitychange', handleVisibilityOrHide);
       window.removeEventListener('achour_native_resume', handleVisibilityOrHide);
       stopAllAudio();
+      recordStartupDiag('react_splash', 'REACT_SPLASH_UNMOUNT', `isPreview=${isPreview} isFireTv=${isFireTV}`);
     };
   }, [isFireTV, splashStyle, soundTrack, stopAllAudio, triggerExitToHome]);
 
