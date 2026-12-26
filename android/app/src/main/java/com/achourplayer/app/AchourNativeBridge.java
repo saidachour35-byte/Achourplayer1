@@ -500,6 +500,16 @@ public class AchourNativeBridge {
     }
 
     @JavascriptInterface
+    public void setVideoQuality(int qualityIndex) {
+        mainHandler.post(() -> {
+            AchourNativePlayerView pv = playerView;
+            if (pv != null) {
+                pv.setVideoQuality(qualityIndex);
+            }
+        });
+    }
+
+    @JavascriptInterface
     public void setSubtitleStyle(float fontSizeSp, String textColorHex, String bgMode) {
         mainHandler.post(() -> {
             AchourNativePlayerView pv = playerView;
@@ -549,6 +559,12 @@ public class AchourNativeBridge {
     public String getSubtitleTracks() {
         AchourNativePlayerView pv = playerView;
         return pv == null ? "[]" : pv.getCachedSubtitleTracks();
+    }
+
+    @JavascriptInterface
+    public String getVideoQualities() {
+        AchourNativePlayerView pv = playerView;
+        return pv == null ? "[]" : pv.getCachedVideoQualities();
     }
 
     @JavascriptInterface

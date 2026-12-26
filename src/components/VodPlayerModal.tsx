@@ -393,6 +393,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
   const lastNativeResRawRef = useRef<string>('');
   const lastNativeAudioRawRef = useRef<string>('');
   const lastNativeSubsRawRef = useRef<string>('');
+  const lastNativeQualitiesRawRef = useRef<string>('');
   const lastSavedProgressSecRef = useRef<number>(-1);
   const startedPlaybackKeyRef = useRef<string>('');
   const preDispatchedStreamKeyRef = useRef<string>('');
@@ -986,8 +987,10 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
     // Reset per-stream transient states without triggering redundant renders on rapid zaps
     setAudioTracks(prev => (prev.length ? [] : prev));
     setSubtitles(prev => (prev.length ? [] : prev));
+    setHlsQualities(prev => (prev.length ? [] : prev));
     setSelectedAudioTrack(prev => (prev === -1 ? prev : -1));
     setSelectedSubtitle(prev => (prev === -1 ? prev : -1));
+    setSelectedQuality(prev => (prev === -1 ? prev : -1));
     setRealResolution(prev => (prev ? '' : prev));
     setPlaybackFailed(false);
     webLiveAttemptStartedAtRef.current = Date.now();
@@ -1133,6 +1136,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
       lastNativeResRawRef.current = '';
       lastNativeAudioRawRef.current = '';
       lastNativeSubsRawRef.current = '';
+      lastNativeQualitiesRawRef.current = '';
       failedPlaybackKeyRef.current = '';
 
       const playbackKey = `${vodId}__${resolvedEpisodeIndex}__${activeStreamUrl}`;
@@ -1452,6 +1456,27 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
                 if (activeSub && typeof activeSub.id === 'number') {
                   setSelectedSubtitle(activeSub.id);
                 }
+              }
+            }
+          }
+
+          if (shouldPollTracks && typeof native.getVideoQualities === 'function') {
+            const rawQuals = native.getVideoQualities() || '';
+            if (rawQuals && rawQuals !== lastNativeQualitiesRawRef.current) {
+              lastNativeQualitiesRawRef.current = rawQuals;
+              const parsedQuals = JSON.parse(rawQuals);
+              if (Array.isArray(parsedQuals)) {
+                const normalizedQuals = parsedQuals.map((q: any, i: number) => ({
+                  id: typeof q.id === 'number' ? q.id : i,
+                  height: typeof q.height === 'number' ? q.height : 0,
+                  bitrate: typeof q.bitrate === 'number' ? q.bitrate : 0,
+                  name: typeof q.label === 'string' && q.label
+                    ? q.label
+                    : (typeof q.height === 'number' && q.height > 0 ? `${q.height}p` : `Quality ${i + 1}`)
+                }));
+                setHlsQualities(normalizedQuals);
+                const activeQual = parsedQuals.find((q: any) => q.selected);
+                setSelectedQuality(activeQual && typeof activeQual.id === 'number' ? activeQual.id : -1);
               }
             }
           }
@@ -2762,6 +2787,13 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
   };
 
   const handleSelectQuality = (qualityId: number) => {
+    const native = typeof window !== 'undefined' ? (window as any).AchourNative : null;
+    if (isNativeApp() && native && typeof native.setVideoQuality === 'function') {
+      try { native.setVideoQuality(qualityId); } catch (e) {}
+      setSelectedQuality(qualityId);
+      setActivePopup('none');
+      return;
+    }
     if (hlsRef.current) {
       hlsRef.current.currentLevel = qualityId;
       setSelectedQuality(qualityId);
@@ -3098,7 +3130,7 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
         return;
       }
       if (action === 'YELLOW' || e.key === 'y' || e.key === 'Yellow' || e.keyCode === 405) {
-        if (!isLive && hlsQualities.length > 0) {
+        if (hlsQualities.length > 1) {
           e.preventDefault();
           e.stopPropagation();
           resetControlsTimeout();
@@ -3949,6 +3981,30 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
                         </span>
                       );
                     })()}
+
+                    {/* 8. Manual Quality Selector (shown ONLY when >1 playable variant exists) */}
+                    {hlsQualities.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openPopup('quality', e.currentTarget);
+                        }}
+                        data-tv-focusable="true"
+                        data-tv-live-btn="quality"
+                        data-tv-focus-inset="true"
+                        tabIndex={0}
+                        className="h-8 px-2.5 rounded-full bg-white/10 hover:bg-white/20 border border-white/15 text-white text-[11px] font-medium flex items-center gap-1 transition-colors focus:outline-none shrink-0 whitespace-nowrap"
+                        title={t('quality')}
+                      >
+                        <Zap className="w-3.5 h-3.5 text-gold shrink-0" />
+                        <span className="font-sans tabular-nums">
+                          {selectedQuality === -1
+                            ? (isRtl ? 'تلقائي' : 'Auto')
+                            : (hlsQualities.find(q => q.id === selectedQuality)?.name || (isRtl ? 'الجودة' : 'Quality'))}
+                        </span>
+                      </button>
+                    )}
                   </div>
                   )}
                 </div>
@@ -4165,6 +4221,25 @@ export const VodPlayerModal: React.FC<VodPlayerModalProps> = ({
                       >
                         <SubtitleIcon className="w-3.5 h-3.5" />
                         <span>{isRtl ? 'الترجمة' : 'Subtitles'}</span>
+                      </button>
+                    )}
+
+                    {hlsQualities.length > 1 && (
+                      <button
+                        onClick={(e) => openPopup('quality', e.currentTarget)}
+                        data-tv-focusable="true"
+                        data-tv-vod-item="quality"
+                        data-tv-focus-inset="true"
+                        tabIndex={0}
+                        className="h-8 px-2.5 rounded-full bg-white/10 hover:bg-white/20 border border-white/15 text-white text-[11px] font-medium flex items-center gap-1 transition-colors focus:outline-none shrink-0 whitespace-nowrap"
+                        title={t('quality')}
+                      >
+                        <Zap className="w-3.5 h-3.5 text-gold shrink-0" />
+                        <span className="font-sans tabular-nums">
+                          {selectedQuality === -1
+                            ? (isRtl ? 'تلقائي' : 'Auto')
+                            : (hlsQualities.find(q => q.id === selectedQuality)?.name || (isRtl ? 'الجودة' : 'Quality'))}
+                        </span>
                       </button>
                     )}
 

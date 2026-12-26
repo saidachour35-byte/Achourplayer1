@@ -101,17 +101,33 @@ public final class AchourStreamUtils {
     }
 
     private static final int MAX_REMEMBERED_STREAM_STAGES = 64;
-    private static final Map<String, Integer> rememberedVideoStageByUrl =
-            new LinkedHashMap<String, Integer>(MAX_REMEMBERED_STREAM_STAGES, 0.75f, true) {
+    private static final long REMEMBERED_STAGE_TTL_MS = 6L * 60L * 60L * 1000L;
+
+    private static final class StageEntry {
+        final int stage;
+        final long savedAtMs;
+
+        StageEntry(int stage, long savedAtMs) {
+            this.stage = stage;
+            this.savedAtMs = savedAtMs;
+        }
+
+        boolean isValid(long nowMs) {
+            return stage > 0 && nowMs - savedAtMs <= REMEMBERED_STAGE_TTL_MS;
+        }
+    }
+
+    private static final Map<String, StageEntry> rememberedVideoStageByUrl =
+            new LinkedHashMap<String, StageEntry>(MAX_REMEMBERED_STREAM_STAGES, 0.75f, true) {
                 @Override
-                protected boolean removeEldestEntry(Map.Entry<String, Integer> eldest) {
+                protected boolean removeEldestEntry(Map.Entry<String, StageEntry> eldest) {
                     return size() > MAX_REMEMBERED_STREAM_STAGES;
                 }
             };
-    private static final Map<String, Integer> rememberedAudioStageByUrl =
-            new LinkedHashMap<String, Integer>(MAX_REMEMBERED_STREAM_STAGES, 0.75f, true) {
+    private static final Map<String, StageEntry> rememberedAudioStageByUrl =
+            new LinkedHashMap<String, StageEntry>(MAX_REMEMBERED_STREAM_STAGES, 0.75f, true) {
                 @Override
-                protected boolean removeEldestEntry(Map.Entry<String, Integer> eldest) {
+                protected boolean removeEldestEntry(Map.Entry<String, StageEntry> eldest) {
                     return size() > MAX_REMEMBERED_STREAM_STAGES;
                 }
             };
@@ -120,9 +136,15 @@ public final class AchourStreamUtils {
         if (url == null || isLegacyFireTvOrApi25()) return 0;
         String key = url.trim();
         if (key.isEmpty()) return 0;
+        long now = System.currentTimeMillis();
         synchronized (rememberedVideoStageByUrl) {
-            Integer stage = rememberedVideoStageByUrl.get(key);
-            return stage != null ? stage : 0;
+            StageEntry entry = rememberedVideoStageByUrl.get(key);
+            if (entry == null) return 0;
+            if (!entry.isValid(now)) {
+                rememberedVideoStageByUrl.remove(key);
+                return 0;
+            }
+            return entry.stage;
         }
     }
 
@@ -130,10 +152,11 @@ public final class AchourStreamUtils {
         if (url == null || stage <= 0) return;
         String key = url.trim();
         if (key.isEmpty()) return;
+        long now = System.currentTimeMillis();
         synchronized (rememberedVideoStageByUrl) {
-            Integer existing = rememberedVideoStageByUrl.get(key);
-            if (existing == null || stage > existing) {
-                rememberedVideoStageByUrl.put(key, stage);
+            StageEntry existing = rememberedVideoStageByUrl.get(key);
+            if (existing == null || !existing.isValid(now) || stage >= existing.stage) {
+                rememberedVideoStageByUrl.put(key, new StageEntry(stage, now));
             }
         }
     }
@@ -142,9 +165,15 @@ public final class AchourStreamUtils {
         if (url == null) return 0;
         String key = url.trim();
         if (key.isEmpty()) return 0;
+        long now = System.currentTimeMillis();
         synchronized (rememberedAudioStageByUrl) {
-            Integer stage = rememberedAudioStageByUrl.get(key);
-            return stage != null ? stage : 0;
+            StageEntry entry = rememberedAudioStageByUrl.get(key);
+            if (entry == null) return 0;
+            if (!entry.isValid(now)) {
+                rememberedAudioStageByUrl.remove(key);
+                return 0;
+            }
+            return entry.stage;
         }
     }
 
@@ -152,10 +181,11 @@ public final class AchourStreamUtils {
         if (url == null || stage <= 0) return;
         String key = url.trim();
         if (key.isEmpty()) return;
+        long now = System.currentTimeMillis();
         synchronized (rememberedAudioStageByUrl) {
-            Integer existing = rememberedAudioStageByUrl.get(key);
-            if (existing == null || stage > existing) {
-                rememberedAudioStageByUrl.put(key, stage);
+            StageEntry existing = rememberedAudioStageByUrl.get(key);
+            if (existing == null || !existing.isValid(now) || stage >= existing.stage) {
+                rememberedAudioStageByUrl.put(key, new StageEntry(stage, now));
             }
         }
     }
